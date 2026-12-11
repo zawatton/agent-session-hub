@@ -11,10 +11,10 @@ BATCH = $(EMACS) -Q --batch -L $(EAT_DIR) -L $(LISP_DIR) -L . -L test
 .PHONY: compile test e2e clean
 
 compile:
-	rm -f agent-session-hub.elc
+	rm -f *.elc
 	$(BATCH) --eval '(setq byte-compile-error-on-warn t)' \
-	  -f batch-byte-compile agent-session-hub.el
-	rm -f agent-session-hub.elc
+	  -f batch-byte-compile $(wildcard agent-session-hub*.el)
+	rm -f *.elc
 
 test:
 	$(BATCH) $(foreach t,$(wildcard test/*-test.el),-l $(t)) \

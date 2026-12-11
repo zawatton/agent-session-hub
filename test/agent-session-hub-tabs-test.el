@@ -1,0 +1,34 @@
+;;; agent-session-hub-tabs-test.el --- Tests for hub tabs  -*- lexical-binding: t; -*-
+
+(require 'ert)
+(require 'agent-session-hub-tabs)
+
+(ert-deftest agent-session-hub-tabs-test-clean-title ()
+  "Status glyphs are dropped; empty titles and program paths are not names."
+  (should (equal (agent-session-hub-tabs--clean-title "\u2733 \u67ff\u539f")
+                 "\u67ff\u539f"))
+  (should (equal (agent-session-hub-tabs--clean-title "\u2802 dev/nelisp") "dev/nelisp"))
+  (should-not (agent-session-hub-tabs--clean-title "\u2733 "))
+  (should-not (agent-session-hub-tabs--clean-title "c:\\WINDOWS\\ssh.exe"))
+  (should-not (agent-session-hub-tabs--clean-title nil)))
+
+(ert-deftest agent-session-hub-tabs-test-group-order-and-name ()
+  "Remote buffers come first and are named after their session."
+  (let ((remote (generate-new-buffer "*ash:h:zeta*"))
+        (local (generate-new-buffer "*ash-local:claude:Notes*"))
+        (other (generate-new-buffer "plain")))
+    (unwind-protect
+        (progn
+          (with-current-buffer remote
+            (setq-local agent-session-hub-buffer-session
+                        (agent-session-hub-session-create :host "h" :name "zeta")))
+          (with-current-buffer local
+            (setq-local agent-session-hub-local-buffer-record '(:agent "claude")))
+          (should (equal (agent-session-hub-tabs--buffers) (list remote local)))
+          (should (equal (agent-session-hub-tabs--group local) "local"))
+          (should (equal (agent-session-hub-tabs--name remote) "zeta"))
+          (should (equal (agent-session-hub-tabs--name local) "ash-local:claude:Notes"))
+          (should-not (agent-session-hub-tabs--group other)))
+      (mapc #'kill-buffer (list remote local other)))))
+
+;;; agent-session-hub-tabs-test.el ends here
