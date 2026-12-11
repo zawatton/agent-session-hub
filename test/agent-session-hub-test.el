@@ -118,6 +118,15 @@ even when it had drifted away before."
     (should (= (point) (eat-term-display-cursor eat-terminal)))
     (should (= (point) (+ (point-min) 5)))))
 
+(ert-deftest agent-session-hub-test-line-display-unwrapped ()
+  "Hub buffers truncate instead of wrapping, even under visual-line-mode."
+  (with-temp-buffer
+    (visual-line-mode 1)
+    (agent-session-hub--set-line-display)
+    (should-not visual-line-mode)
+    (should-not word-wrap)
+    (should truncate-lines)))
+
 (ert-deftest agent-session-hub-test-broker-cwd-upcases-drive ()
   "A lower-case drive letter in the cwd reaches the broker upper-cased."
   (should (equal (agent-session-hub--broker-command

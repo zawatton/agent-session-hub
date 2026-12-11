@@ -391,11 +391,22 @@ See `agent-session-hub-ambiguous-width'."
                                 agent-session-hub-ambiguous-width)))
       (setq-local char-width-table table))))
 
+(defun agent-session-hub--set-line-display ()
+  "Show the current buffer's lines unwrapped.
+Terminal lines already fit the window.  Text displayed at point, such
+as an input method's inline preedit, would otherwise push a full line
+past the window edge and wrap it, shifting every line below."
+  (when (bound-and-true-p visual-line-mode)
+    (visual-line-mode -1))
+  (setq-local word-wrap nil)
+  (setq-local truncate-lines t))
+
 (defun agent-session-hub--spawn (buffer name command &optional cwd)
   "Run COMMAND (PROGRAM . ARGS) in the eat BUFFER as process NAME.
 A non-nil CWD is the working directory of COMMAND."
   (with-current-buffer buffer
-    (agent-session-hub--set-char-widths))
+    (agent-session-hub--set-char-widths)
+    (agent-session-hub--set-line-display))
   (if (eq system-type 'windows-nt)
       (agent-session-hub--spawn-broker buffer name command cwd)
     (let ((default-directory (if cwd (file-name-as-directory cwd)
