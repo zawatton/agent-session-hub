@@ -17,7 +17,7 @@ compile:
 	rm -f agent-session-hub.elc
 
 test:
-	$(BATCH) -l test/agent-session-hub-test.el \
+	$(BATCH) $(foreach t,$(wildcard test/*-test.el),-l $(t)) \
 	  --eval '(ert-run-tests-batch-and-exit $(if $(SELECTOR),"$(SELECTOR)",t))'
 
 # Convenience wrapper.  The ledger calls test/run-e2e.sh directly because

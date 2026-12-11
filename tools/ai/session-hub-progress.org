@@ -48,22 +48,36 @@ cmd: sh test/run-e2e.sh restore
 ** S3.4 Live: the user's Emacs loads the package and restores sessions at startup
 pending
 
-* S4 Session overview, agent-state detection and local-agent resume
+* S4 Agent-state detection, overview, notification and local-agent resume
 
-** S4.1 Agent-state detection is pluggable per agent (claude, codex, generic)
-pending
+** S4.1 Agent-state detection is pluggable per agent (claude, codex, generic) and classifies recorded real pane captures
+cmd: make test SELECTOR=agent-session-hub-test-state
 
-** S4.2 Overview buffer lists sessions with detected state
-pending
+** S4.2 Overview buffer lists sessions with detected state and opens the session at point
+cmd: make test SELECTOR=agent-session-hub-test-overview
 
-** S4.3 Waiting-for-input notification fires once per transition
-pending
+** S4.3 Waiting-for-input notification fires once per transition, not on every poll
+cmd: make test SELECTOR=agent-session-hub-test-notify
 
-** S4.4 Windows-local agent sessions are recorded and resumed after restart
-pending
+** S4.4 E2E: polling the remote host classifies a probe session running a fake waiting agent
+#+REQUIRES: ASH_TEST_HOST
+#+TIMEOUT: 120
+cmd: sh test/run-e2e.sh state
 
-** S4.5 Wide (CJK) characters render without inserted spaces
-pending
+** S4.5 Local agents are recorded (dir, agent, session id) and the resume command is built per agent
+cmd: make test SELECTOR=agent-session-hub-test-local
 
-** S4.6 E2E: after a real restart, remote sessions and local agents come back without manual steps
+** S4.6 E2E: a recorded local agent is relaunched through the broker after its buffer is killed
+#+TIMEOUT: 120
+cmd: sh test/run-e2e.sh local
+
+** S4.7 Wide (CJK) characters render without inserted spaces, and a wide char at the last column does not hang
+cmd: make test SELECTOR=agent-session-hub-test-wide
+
+** S4.8 E2E: Japanese output from the remote host renders in the eat buffer with no inserted spaces
+#+REQUIRES: ASH_TEST_HOST
+#+TIMEOUT: 120
+cmd: sh test/run-e2e.sh wide
+
+** S4.9 Live: after a real Windows restart, remote sessions and local agents come back without manual steps
 pending
