@@ -1,0 +1,69 @@
+#+TITLE: agent-session-hub
+
+* S1 Terminal size sync between eat and the pty broker
+
+** S1.1 Package byte-compiles with no warnings
+cmd: make compile
+
+** S1.2 Resize message encoding and dispatch are unit-tested
+cmd: make test SELECTOR=agent-session-hub-test-resize
+
+** S1.3 Broker is spawned with the eat terminal's current size
+cmd: make test SELECTOR=agent-session-hub-test-spawn-size
+
+** S1.4 E2E: resizing the eat terminal changes the remote tmux client size
+#+REQUIRES: ASH_TEST_HOST
+#+TIMEOUT: 120
+cmd: make e2e E2E=resize
+
+* S2 Open a remote tmux session in an eat buffer
+
+** S2.1 tmux session-list output is parsed into session records
+cmd: make test SELECTOR=agent-session-hub-test-parse
+
+** S2.2 Opening a session reuses a live buffer and replaces a dead one
+cmd: make test SELECTOR=agent-session-hub-test-buffer
+
+** S2.3 No host, user or path is hard-coded in the package
+cmd: ! grep -nE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|[A-Za-z]:/|madblack' agent-session-hub.el
+
+** S2.4 E2E: typed input reaches tmux and output (incl. Japanese) appears in the buffer
+#+REQUIRES: ASH_TEST_HOST
+#+TIMEOUT: 120
+cmd: make e2e E2E=open
+
+* S3 Restore every session after a Windows restart
+
+** S3.1 restore-all opens one buffer per remote session
+cmd: make test SELECTOR=agent-session-hub-test-restore
+
+** S3.2 restore-all retries while the host is unreachable, then gives up cleanly
+cmd: make test SELECTOR=agent-session-hub-test-retry
+
+** S3.3 E2E: after all hub buffers are killed, restore-all brings back live buffers for every probe session
+#+REQUIRES: ASH_TEST_HOST
+#+TIMEOUT: 180
+cmd: make e2e E2E=restore
+
+** S3.4 Live: the user's Emacs loads the package and restores sessions at startup
+pending
+
+* S4 Session overview, agent-state detection and local-agent resume
+
+** S4.1 Agent-state detection is pluggable per agent (claude, codex, generic)
+pending
+
+** S4.2 Overview buffer lists sessions with detected state
+pending
+
+** S4.3 Waiting-for-input notification fires once per transition
+pending
+
+** S4.4 Windows-local agent sessions are recorded and resumed after restart
+pending
+
+** S4.5 Wide (CJK) characters render without inserted spaces
+pending
+
+** S4.6 E2E: after a real restart, remote sessions and local agents come back without manual steps
+pending
