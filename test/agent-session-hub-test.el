@@ -141,6 +141,20 @@ even when it had drifted away before."
         (while (not reply) (accept-process-output nil 0.1)))
       (should (eq (car reply) 'error)))))
 
+(defvar evil-local-mode)
+(defvar evil-state)
+
+(ert-deftest agent-session-hub-test-follow-respects-evil-state ()
+  "Point follows the cursor in evil insert state but not in normal state."
+  (with-temp-buffer
+    (setq-local eat--semi-char-mode t)
+    (let ((evil-local-mode t) (evil-state 'insert))
+      (should (agent-session-hub--typing-state-p)))
+    (let ((evil-local-mode t) (evil-state 'normal))
+      (should-not (agent-session-hub--typing-state-p)))
+    (let ((evil-local-mode nil))
+      (should (agent-session-hub--typing-state-p)))))
+
 (ert-deftest agent-session-hub-test-broker-cwd-upcases-drive ()
   "A lower-case drive letter in the cwd reaches the broker upper-cased."
   (should (equal (agent-session-hub--broker-command

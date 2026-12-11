@@ -448,7 +448,8 @@ A non-nil CWD is the working directory of COMMAND."
   (with-current-buffer buffer
     (agent-session-hub--set-char-widths)
     (agent-session-hub--set-line-display)
-    (agent-session-hub--set-faint-face))
+    (agent-session-hub--set-faint-face)
+    (agent-session-hub--init-evil-state))
   (if (eq system-type 'windows-nt)
       (agent-session-hub--spawn-broker buffer name command cwd)
     (let ((default-directory (if cwd (file-name-as-directory cwd)
@@ -576,10 +577,35 @@ lag, while moving point alone redisplays only the changed lines."
 While keys go to the terminal (semi-char or char mode) point always
 follows it, even after it drifted; otherwise eat decides, so a user
 reading scrollback in emacs mode is not pulled back."
-  (if (or (bound-and-true-p eat--semi-char-mode)
-          (bound-and-true-p eat--char-mode))
+  (if (and (or (bound-and-true-p eat--semi-char-mode)
+               (bound-and-true-p eat--char-mode))
+           (agent-session-hub--typing-state-p))
       (cons 'buffer (get-buffer-window-list nil nil t))
     (eat--synchronize-scroll-windows)))
+
+(defvar evil-state)
+
+(defun agent-session-hub--typing-state-p ()
+  "Return non-nil unless evil is in a state for moving around.
+In evil's normal or visual state the user moves point to read the
+output, so it must not be pulled back to the cursor."
+  (or (not (bound-and-true-p evil-local-mode))
+      (memq evil-state '(insert emacs replace))))
+
+(defvar-local agent-session-hub--evil-initialized nil
+  "Non-nil once the buffer was put in evil's initial state.")
+
+(declare-function evil-change-to-initial-state "evil-core")
+
+(defun agent-session-hub--init-evil-state ()
+  "Put a new hub buffer in evil's initial state for its mode, once.
+A hub buffer gets evil's default state while it is still in
+`fundamental-mode', so it would start in normal state even when eat
+buffers are meant to start in insert state."
+  (when (and (bound-and-true-p evil-local-mode)
+             (not agent-session-hub--evil-initialized))
+    (setq agent-session-hub--evil-initialized t)
+    (evil-change-to-initial-state)))
 
 (defun agent-session-hub--filter (process output)
   "Process filter for hub buffers: queue OUTPUT of PROCESS and drain later."
