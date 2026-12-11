@@ -1,0 +1,307 @@
+;;; agent-session-hub-test.el --- Unit tests (stubs only, no network)  -*- lexical-binding: t; -*-
+
+(require 'ert)
+(require 'cl-lib)
+(require 'agent-session-hub)
+
+(defconst ash-test--host '(:name "h1" :destination "dest1"))
+
+;;;; Resize
+
+(ert-deftest agent-session-hub-test-resize-message ()
+  (should (equal (agent-session-hub--resize-message 100 30)
+                 (concat (string 0) "CCIH:RESIZE 100 30\n"))))
+
+(defun ash-test--with-fake-process (size-fn body)
+  "Run BODY with a pipe process whose terminal size comes from SIZE-FN.
+BODY receives the process and the list of sent strings (a cons cell
+whose car collects them)."
+  (let* ((buf (generate-new-buffer " *ash-test*"))
+         (proc (make-pipe-process :name "ash-test" :buffer buf :noquery t))
+         (sent (list nil)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local eat-terminal 'fake)
+          (cl-letf (((symbol-function 'eat-term-size)
+                     (lambda (_t) (funcall size-fn)))
+                    ((symbol-function 'agent-session-hub--send-string)
+                     (lambda (_p s) (push s (car sent)))))
+            (funcall body proc sent)))
+      (delete-process proc)
+      (kill-buffer buf))))
+
+(ert-deftest agent-session-hub-test-resize-sync-sends-on-change ()
+  (let ((size (cons 80 24)))
+    (ash-test--with-fake-process
+     (lambda () size)
+     (lambda (proc sent)
+       (process-put proc 'agent-session-hub-size '(80 . 24))
+       (agent-session-hub--sync-size proc)
+       (should (null (car sent)))          ; unchanged: nothing sent
+       (setq size (cons 120 40))
+       (agent-session-hub--sync-size proc)
+       (should (equal (car sent)
+                      (list (agent-session-hub--resize-message 120 40))))
+       (agent-session-hub--sync-size proc) ; same size again
+       (should (= (length (car sent)) 1))))))
+
+(ert-deftest agent-session-hub-test-resize-dispatch ()
+  "The adjust hook resizes eat first, then forwards the new size."
+  (let ((size (cons 80 24)))
+    (ash-test--with-fake-process
+     (lambda () size)
+     (lambda (proc sent)
+       (process-put proc 'agent-session-hub-size '(80 . 24))
+       (cl-letf (((symbol-function 'eat--adjust-process-window-size)
+                  (lambda (_p _w) (setq size (cons 90 33)))))
+         (should (equal (agent-session-hub--adjust-window-size proc nil)
+                        '(90 . 33))))
+       (should (equal (car sent)
+                      (list (agent-session-hub--resize-message 90 33))))))))
+
+;;;; Spawn
+
+(ert-deftest agent-session-hub-test-spawn-size-argv ()
+  (should (equal (agent-session-hub--broker-command
+                  "node" "b.js" 132 41 '("ssh" "-t" "h" "tmux"))
+                 '("node" "b.js" "--cols" "132" "--rows" "41"
+                   "--" "ssh" "-t" "h" "tmux"))))
+
+(ert-deftest agent-session-hub-test-spawn-size-uses-eat-size ()
+  "The broker gets the size eat computed when it builds the command."
+  (let (argv (buf (generate-new-buffer " *ash-spawn*")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-session-hub--node-executable)
+                   (lambda () "node"))
+                  ((symbol-function 'agent-session-hub--broker-js)
+                   (lambda () "b.js"))
+                  ((symbol-function 'agent-session-hub--ensure-windows-pty)
+                   #'ignore)
+                  ((symbol-function 'eat-exec)
+                   (lambda (_b _n cmd _s switches)
+                     ;; Eat calls this with the size of its terminal.
+                     (setq argv (eat--build-command cmd switches 111 37)))))
+          (agent-session-hub--spawn-broker buf "n" '("ssh" "-t" "h" "x"))
+          (should (equal argv '("node" "b.js" "--cols" "111" "--rows" "37"
+                                "--" "ssh" "-t" "h" "x"))))
+      (kill-buffer buf))))
+
+(ert-deftest agent-session-hub-test-spawn-size-recorded ()
+  "The spawn size is remembered so an equal resize sends nothing."
+  (let ((buf (generate-new-buffer " *ash-spawn2*")) proc)
+    (unwind-protect
+        (progn
+          (setq proc (make-pipe-process :name "ash-spawn2" :buffer buf
+                                        :noquery t))
+          (cl-letf (((symbol-function 'agent-session-hub--node-executable)
+                     (lambda () "node"))
+                    ((symbol-function 'agent-session-hub--broker-js)
+                     (lambda () "b.js"))
+                    ((symbol-function 'agent-session-hub--ensure-windows-pty)
+                     #'ignore)
+                    ((symbol-function 'eat-exec)
+                     (lambda (_b _n cmd _s switches)
+                       (eat--build-command cmd switches 100 30))))
+            (agent-session-hub--spawn-broker buf "n" '("ssh")))
+          (should (equal (process-get proc 'agent-session-hub-size)
+                         '(100 . 30)))
+          (should (eq (process-get proc 'adjust-window-size-function)
+                      'agent-session-hub--adjust-window-size)))
+      (when proc (delete-process proc))
+      (kill-buffer buf))))
+
+(ert-deftest agent-session-hub-test-spawn-size-tmux-command ()
+  (let ((agent-session-hub-ssh-program "ssh"))
+    (should (equal (agent-session-hub--tmux-command ash-test--host "s-1")
+                   '("ssh" "-t" "dest1" "tmux new -A -s s-1")))
+    (should-error (agent-session-hub--tmux-command ash-test--host "a b;x")
+                  :type 'user-error)))
+
+;;;; Parsing
+
+(ert-deftest agent-session-hub-test-parse-list ()
+  (let ((l (agent-session-hub--parse-list
+            "claude-1\t1\t1700000000\nnelisp\t0\t1700000100\n"
+            ash-test--host)))
+    (should (= (length l) 2))
+    (should (equal (agent-session-hub-session-name (car l)) "claude-1"))
+    (should (= (agent-session-hub-session-attached (car l)) 1))
+    (should (= (agent-session-hub-session-activity (cadr l)) 1700000100))
+    (should (equal (agent-session-hub-session-host (car l)) "h1"))
+    (should (equal (agent-session-hub-session-destination (car l)) "dest1"))))
+
+(ert-deftest agent-session-hub-test-parse-ignores-noise ()
+  (should (null (agent-session-hub--parse-list
+                 "Warning: something\r\nbad line\nx\ty\n\n" ash-test--host)))
+  (should (null (agent-session-hub--parse-list nil ash-test--host)))
+  (should (= 1 (length (agent-session-hub--parse-list
+                        "Warning\r\ns\t0\t5\r\n" ash-test--host)))))
+
+(ert-deftest agent-session-hub-test-parse-interpret ()
+  (should (eq (car (agent-session-hub--interpret-list ash-test--host 0 "a\t0\t1\n"))
+              'ok))
+  (should (equal (agent-session-hub--interpret-list
+                  ash-test--host 1 "no server running on /tmp/tmux-1/default")
+                 '(ok)))
+  (should (eq (car (agent-session-hub--interpret-list
+                    ash-test--host 255 "ssh: connect to host: timed out"))
+              'error)))
+
+(ert-deftest agent-session-hub-test-parse-hosts ()
+  (let ((agent-session-hub-hosts '(("a" . "u@a") (:name "b" :destination "b")))
+        )
+    (should (equal (agent-session-hub--hosts)
+                   '((:name "a" :destination "u@a")
+                     (:name "b" :destination "b"))))))
+
+;;;; Buffers
+
+(defmacro ash-test--with-stubbed-start (&rest body)
+  "Run BODY with `agent-session-hub--start' replaced by a pipe process."
+  `(let ((agent-session-hub-buffer-name-format "*ash-test:%s:%s*")
+         (starts 0))
+     (cl-letf (((symbol-function 'agent-session-hub--start)
+                (lambda (buffer _h _s)
+                  (cl-incf starts)
+                  (make-pipe-process :name "ash-test-proc" :buffer buffer
+                                     :noquery t))))
+       (unwind-protect (progn ,@body)
+         (dolist (b (buffer-list))
+           (when (string-prefix-p "*ash-test:" (buffer-name b))
+             (let ((kill-buffer-query-functions nil))
+               (kill-buffer b))))))))
+
+(ert-deftest agent-session-hub-test-buffer-name ()
+  (should (equal (agent-session-hub--buffer-name ash-test--host "s1")
+                 "*ash:h1:s1*")))
+
+(ert-deftest agent-session-hub-test-buffer-reuse-live ()
+  (ash-test--with-stubbed-start
+   (let ((b1 (agent-session-hub--open ash-test--host "s1"))
+         (b2 (agent-session-hub--open ash-test--host "s1")))
+     (should (eq b1 b2))
+     (should (= starts 1))
+     (should (equal (agent-session-hub-session-name
+                     (buffer-local-value 'agent-session-hub-buffer-session b1))
+                    "s1")))))
+
+(ert-deftest agent-session-hub-test-buffer-replace-dead ()
+  (ash-test--with-stubbed-start
+   (let* ((b1 (agent-session-hub--open ash-test--host "s1")))
+     (delete-process (get-buffer-process b1))
+     (let ((b2 (agent-session-hub--open ash-test--host "s1")))
+       (should-not (eq b1 b2))
+       (should-not (buffer-live-p b1))
+       (should (agent-session-hub--buffer-live-p b2))
+       (should (= starts 2))))))
+
+(ert-deftest agent-session-hub-test-buffer-resolve-target ()
+  (let ((agent-session-hub-hosts '(("h1" . "d1") ("h2" . "d2")))
+        (cands (list (cons "h2:x" (agent-session-hub-session-create
+                                   :host "h2" :name "x")))))
+    (should (equal (agent-session-hub--resolve-target "h2:x" cands)
+                   '((:name "h2" :destination "d2") . "x")))
+    (should (equal (agent-session-hub--resolve-target "h1:new" cands)
+                   '((:name "h1" :destination "d1") . "new")))
+    (let ((agent-session-hub-hosts '(("only" . "d"))))
+      (should (equal (agent-session-hub--resolve-target "fresh" nil)
+                     '((:name "only" :destination "d") . "fresh"))))))
+
+;;;; Restore
+
+(defmacro ash-test--with-listing (replies &rest body)
+  "Run BODY with async listing answering from REPLIES (a function of host).
+Opened sessions are collected in the variable `opened'."
+  (declare (indent 1))
+  `(let ((opened nil) (calls 0) (scheduled nil) (messages nil))
+     (cl-letf (((symbol-function 'agent-session-hub--list-async)
+                (lambda (host cb) (cl-incf calls)
+                  (funcall cb (funcall ,replies host))))
+               ((symbol-function 'agent-session-hub--open)
+                (lambda (host session &optional _d)
+                  (push (cons (plist-get host :name) session) opened)))
+               ((symbol-function 'agent-session-hub--schedule)
+                (lambda (secs fn) (push secs scheduled) (funcall fn)))
+               ((symbol-function 'agent-session-hub--message)
+                (lambda (fmt &rest args)
+                  (push (apply #'format fmt args) messages))))
+       ,@body)))
+
+(defun ash-test--sessions (host &rest names)
+  (cons 'ok (mapcar (lambda (n) (agent-session-hub-session-create
+                                 :host (plist-get host :name) :name n))
+                    names)))
+
+(ert-deftest agent-session-hub-test-restore-opens-each-session ()
+  (let ((agent-session-hub-hosts '(("h1" . "d1") ("h2" . "d2")))
+        (agent-session-hub-restore-filter nil))
+    (ash-test--with-listing
+        (lambda (h) (if (equal (plist-get h :name) "h1")
+                        (ash-test--sessions h "a" "b")
+                      (ash-test--sessions h "c")))
+      (agent-session-hub-restore-all)
+      (should (equal (sort (copy-sequence opened)
+                           (lambda (x y) (string< (cdr x) (cdr y))))
+                     '(("h1" . "a") ("h1" . "b") ("h2" . "c")))))))
+
+(ert-deftest agent-session-hub-test-restore-filter ()
+  (let ((agent-session-hub-hosts '(("h1" . "d1")))
+        (agent-session-hub-restore-filter "\\`keep-"))
+    (ash-test--with-listing
+        (lambda (h) (ash-test--sessions h "keep-1" "other" "keep-2"))
+      (agent-session-hub-restore-all)
+      (should (= (length opened) 2))
+      (should-not (assoc "other" (mapcar (lambda (c) (cons (cdr c) 1)) opened))))))
+
+(ert-deftest agent-session-hub-test-restore-one-bad-session-does-not-stop ()
+  (let ((agent-session-hub-hosts '(("h1" . "d1")))
+        (agent-session-hub-restore-filter nil))
+    (ash-test--with-listing (lambda (h) (ash-test--sessions h "a" "b"))
+      (let ((orig (symbol-function 'agent-session-hub--open)))
+        (cl-letf (((symbol-function 'agent-session-hub--open)
+                   (lambda (h s &optional d)
+                     (if (equal s "a") (error "boom") (funcall orig h s d)))))
+          (agent-session-hub-restore-all)
+          (should (equal opened '(("h1" . "b")))))))))
+
+;;;; Retry
+
+(ert-deftest agent-session-hub-test-retry-then-give-up ()
+  (let ((agent-session-hub-hosts '(("h1" . "d1")))
+        (agent-session-hub-retry-count 3)
+        (agent-session-hub-retry-interval 7))
+    (ash-test--with-listing (lambda (_h) '(error . "unreachable"))
+      (agent-session-hub-restore-all)
+      (should (= calls 4))                ; first attempt plus 3 retries
+      (should (equal scheduled '(7 7 7)))
+      (should (null opened))
+      (should (cl-some (lambda (m) (string-match-p "giving up" m)) messages)))))
+
+(ert-deftest agent-session-hub-test-retry-succeeds-later ()
+  (let ((agent-session-hub-hosts '(("h1" . "d1")))
+        (agent-session-hub-retry-count 5)
+        (agent-session-hub-restore-filter nil)
+        (n 0))
+    (ash-test--with-listing
+        (lambda (h) (if (< (cl-incf n) 3)
+                        '(error . "down")
+                      (ash-test--sessions h "a")))
+      (agent-session-hub-restore-all)
+      (should (= calls 3))
+      (should (equal opened '(("h1" . "a"))))
+      (should-not (cl-some (lambda (m) (string-match-p "giving up" m))
+                           messages)))))
+
+(ert-deftest agent-session-hub-test-retry-hosts-are-independent ()
+  (let ((agent-session-hub-hosts '(("down" . "d1") ("up" . "d2")))
+        (agent-session-hub-retry-count 1)
+        (agent-session-hub-restore-filter nil))
+    (ash-test--with-listing
+        (lambda (h) (if (equal (plist-get h :name) "down")
+                        '(error . "x")
+                      (ash-test--sessions h "a")))
+      (agent-session-hub-restore-all)
+      (should (equal opened '(("up" . "a")))))))
+
+(provide 'agent-session-hub-test)
+;;; agent-session-hub-test.el ends here

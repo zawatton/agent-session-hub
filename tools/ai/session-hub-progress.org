@@ -14,7 +14,7 @@ cmd: make test SELECTOR=agent-session-hub-test-spawn-size
 ** S1.4 E2E: resizing the eat terminal changes the remote tmux client size
 #+REQUIRES: ASH_TEST_HOST
 #+TIMEOUT: 120
-cmd: make e2e E2E=resize
+cmd: sh test/run-e2e.sh resize
 
 * S2 Open a remote tmux session in an eat buffer
 
@@ -30,7 +30,7 @@ cmd: test -f agent-session-hub.el && ! grep -nE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|
 ** S2.4 E2E: typed input reaches tmux and output (incl. Japanese) appears in the buffer
 #+REQUIRES: ASH_TEST_HOST
 #+TIMEOUT: 120
-cmd: make e2e E2E=open
+cmd: sh test/run-e2e.sh open
 
 * S3 Restore every session after a Windows restart
 
@@ -43,7 +43,7 @@ cmd: make test SELECTOR=agent-session-hub-test-retry
 ** S3.3 E2E: after all hub buffers are killed, restore-all brings back live buffers for every probe session
 #+REQUIRES: ASH_TEST_HOST
 #+TIMEOUT: 180
-cmd: make e2e E2E=restore
+cmd: sh test/run-e2e.sh restore
 
 ** S3.4 Live: the user's Emacs loads the package and restores sessions at startup
 pending

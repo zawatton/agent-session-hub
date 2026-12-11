@@ -1,0 +1,550 @@
+;;; agent-session-hub.el --- Keep terminal agents alive in remote tmux  -*- lexical-binding: t; -*-
+
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "29.1") (eat "0.9"))
+;; Keywords: processes, terminals, tools
+
+;;; Commentary:
+
+;; Agent-agnostic hub for long-running terminal programs (claude, codex,
+;; any CLI).  The programs live in tmux sessions on a remote Linux host,
+;; so they survive Windows and Emacs restarts.  Each tmux session is
+;; shown in an `eat' buffer; `agent-session-hub-restore-all' re-opens all
+;; of them after Emacs restarts.
+;;
+;; Native Windows Emacs has no pty.  There the terminal is attached
+;; through a node-pty broker (broker.js) that owns a real ConPTY.  The
+;; broker pty and eat's terminal must have the same size, otherwise tmux
+;; output is drawn wrongly: the broker is spawned with eat's current size
+;; and every eat resize is forwarded to it as a control line.
+;;
+;; Nothing is installed into the user's init.  To restore at startup set
+;; `agent-session-hub-restore-on-startup' (via Customize) or add
+;; `agent-session-hub-maybe-restore-on-startup' to
+;; `emacs-startup-hook' yourself.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+(require 'eat)
+
+(declare-function my-ccib--filter "my-claude-code-ide-broker")
+(declare-function my-ccib--char-width-advice "my-claude-code-ide-broker")
+(declare-function my-ccib--clamp-current-buffer "my-claude-code-ide-broker")
+
+;;;; Customization
+
+(defgroup agent-session-hub nil
+  "Remote tmux sessions for terminal agents, shown in eat buffers."
+  :group 'eat
+  :prefix "agent-session-hub-")
+
+(defcustom agent-session-hub-hosts nil
+  "Remote hosts that carry the tmux sessions.
+Each element is either (NAME . DESTINATION) or a plist
+\(:name NAME :destination DESTINATION).  DESTINATION is anything the
+ssh client accepts, such as USER@HOST or a Host alias."
+  :type '(repeat (choice (cons :tag "Pair" string string)
+                         (plist :tag "Plist"
+                                :options ((:name string)
+                                          (:destination string)))))
+  :group 'agent-session-hub)
+
+(defcustom agent-session-hub-ssh-program nil
+  "The ssh program, or nil to derive it.
+On Windows the OpenSSH client under the system root is used, elsewhere
+the first `ssh' on `exec-path'."
+  :type '(choice (const :tag "Derive" nil) file)
+  :group 'agent-session-hub)
+
+(defcustom agent-session-hub-node-program "node"
+  "Node.js executable that runs the pty broker (Windows only)."
+  :type 'string
+  :group 'agent-session-hub)
+
+(defcustom agent-session-hub-broker-path nil
+  "Path of the node-pty broker script, or nil to derive it.
+The derived path is ccih-pty-broker/broker.js below the
+custom-lisp directory of `user-emacs-directory'."
+  :type '(choice (const :tag "Derive" nil) file)
+  :group 'agent-session-hub)
+
+(defcustom agent-session-hub-connect-timeout 5
+  "Seconds ssh waits for a connection when listing sessions."
+  :type 'integer
+  :group 'agent-session-hub)
+
+(defcustom agent-session-hub-retry-count 5
+  "How many times `agent-session-hub-restore-all' retries a host.
+The retries come after the first attempt."
+  :type 'integer
+  :group 'agent-session-hub)
+
+(defcustom agent-session-hub-retry-interval 10
+  "Seconds between retries of an unreachable host."
+  :type 'number
+  :group 'agent-session-hub)
+
+(defcustom agent-session-hub-restore-filter nil
+  "Restrict which sessions `agent-session-hub-restore-all' opens.
+nil means every session.  A string is a regexp matched against the
+session name.  A function is called with a session record and
+returns non-nil to restore it."
+  :type '(choice (const :tag "All sessions" nil)
+                 (regexp :tag "Name regexp")
+                 function)
+  :group 'agent-session-hub)
+
+(defcustom agent-session-hub-buffer-name-format "*ash:%s:%s*"
+  "Format of buffer names; arguments are the host name and session name."
+  :type 'string
+  :group 'agent-session-hub)
+
+(defcustom agent-session-hub-restore-on-startup nil
+  "Non-nil means restore all sessions when Emacs has started.
+Setting this through Customize puts
+`agent-session-hub-maybe-restore-on-startup' on
+`emacs-startup-hook'; the package never touches the hook otherwise."
+  :type 'boolean
+  :set (lambda (symbol value)
+         (set-default symbol value)
+         (if value
+             (add-hook 'emacs-startup-hook
+                       #'agent-session-hub-maybe-restore-on-startup)
+           (remove-hook 'emacs-startup-hook
+                        #'agent-session-hub-maybe-restore-on-startup)))
+  :group 'agent-session-hub)
+
+;;;; Session records and hosts
+
+(cl-defstruct (agent-session-hub-session
+               (:constructor agent-session-hub-session-create)
+               (:copier nil))
+  "A remote multiplexer session.
+PROPS is a plist reserved for per-session extensions."
+  host destination name attached activity props)
+
+(defun agent-session-hub--message (format-string &rest args)
+  "Show FORMAT-STRING with ARGS, prefixed with the package name."
+  (apply #'message (concat "agent-session-hub: " format-string) args))
+
+(defun agent-session-hub--send-string (process string)
+  "Send STRING to PROCESS."
+  (process-send-string process string))
+
+(defun agent-session-hub--normalize-host (entry)
+  "Return host ENTRY as a plist (:name NAME :destination DEST)."
+  (if (and (consp entry) (keywordp (car entry)))
+      (list :name (plist-get entry :name)
+            :destination (plist-get entry :destination))
+    (list :name (car entry) :destination (cdr entry))))
+
+(defun agent-session-hub--hosts ()
+  "Return `agent-session-hub-hosts' as a list of normalized plists."
+  (mapcar #'agent-session-hub--normalize-host agent-session-hub-hosts))
+
+(defun agent-session-hub--host-by-name (name)
+  "Return the normalized host called NAME, or signal a user error."
+  (or (cl-find name (agent-session-hub--hosts)
+               :key (lambda (h) (plist-get h :name)) :test #'equal)
+      (user-error "Unknown host: %s" name)))
+
+(defun agent-session-hub--valid-session-name-p (name)
+  "Return non-nil when NAME is safe to pass to a remote shell."
+  (and (stringp name) (string-match-p "\\`[[:alnum:]_-]+\\'" name)))
+
+(defun agent-session-hub--ssh-program ()
+  "Return the ssh program to run."
+  (or agent-session-hub-ssh-program
+      (if (eq system-type 'windows-nt)
+          (expand-file-name "System32/OpenSSH/ssh.exe"
+                            (or (getenv "SystemRoot") "/Windows"))
+        (or (executable-find "ssh") "ssh"))))
+
+;;;; Parsing tmux output
+
+(defconst agent-session-hub--list-format
+  (mapconcat #'identity
+             '("#S" "#{session_attached}" "#{session_activity}") "\t")
+  "Format string given to `tmux ls -F'.")
+
+(defun agent-session-hub--parse-list (output host-plist)
+  "Parse tmux session list OUTPUT of the host HOST-PLIST.
+Return a list of `agent-session-hub-session' records.  Lines that do
+not have the three tab separated fields are ignored."
+  (let (result)
+    (dolist (line (split-string (or output "") "[\r\n]+" t))
+      (let ((fields (split-string line "\t")))
+        (when (and (= (length fields) 3)
+                   (agent-session-hub--valid-session-name-p (nth 0 fields))
+                   (string-match-p "\\`[0-9]+\\'" (nth 1 fields))
+                   (string-match-p "\\`[0-9]+\\'" (nth 2 fields)))
+          (push (agent-session-hub-session-create
+                 :host (plist-get host-plist :name)
+                 :destination (plist-get host-plist :destination)
+                 :name (nth 0 fields)
+                 :attached (string-to-number (nth 1 fields))
+                 :activity (string-to-number (nth 2 fields)))
+                result))))
+    (nreverse result)))
+
+(defun agent-session-hub--interpret-list (host-plist exit-code output)
+  "Interpret the result of listing sessions on HOST-PLIST.
+EXIT-CODE and OUTPUT come from the ssh process.  Return (ok . SESSIONS)
+or (error . MESSAGE).  A host without a tmux server has no sessions."
+  (cond
+   ((eq exit-code 0)
+    (cons 'ok (agent-session-hub--parse-list output host-plist)))
+   ((and (eq exit-code 1)
+         (string-match-p
+          "no server running\\|error connecting to\\|No such file"
+          (or output "")))
+    (cons 'ok nil))
+   (t (cons 'error (format "ssh/tmux failed with status %s: %s"
+                           exit-code (string-trim (or output "")))))))
+
+(defun agent-session-hub--list-args (host-plist)
+  "Return the ssh arguments that list the sessions of HOST-PLIST."
+  (list "-o" "BatchMode=yes"
+        "-o" (format "ConnectTimeout=%d" agent-session-hub-connect-timeout)
+        (plist-get host-plist :destination)
+        (format "tmux ls -F '%s'" agent-session-hub--list-format)))
+
+;;;; Listing sessions
+
+(defun agent-session-hub--list-sync (host-plist)
+  "List the sessions of HOST-PLIST synchronously.
+Return (ok . SESSIONS) or (error . MESSAGE)."
+  (with-temp-buffer
+    (let ((coding-system-for-read 'utf-8-unix))
+      (condition-case err
+          (let ((code (apply #'call-process
+                             (agent-session-hub--ssh-program) nil t nil
+                             (agent-session-hub--list-args host-plist))))
+            (agent-session-hub--interpret-list
+             host-plist code (buffer-string)))
+        (error (cons 'error (error-message-string err)))))))
+
+(defun agent-session-hub--list-async (host-plist callback)
+  "List the sessions of HOST-PLIST without blocking.
+Call CALLBACK with (ok . SESSIONS) or (error . MESSAGE) when done."
+  (let ((buf (generate-new-buffer " *ash-list*")))
+    (condition-case err
+        (make-process
+         :name "ash-list" :buffer buf :noquery t
+         :connection-type 'pipe :coding 'utf-8-unix
+         :command (cons (agent-session-hub--ssh-program)
+                        (agent-session-hub--list-args host-plist))
+         :sentinel
+         (lambda (proc _event)
+           (when (memq (process-status proc) '(exit signal))
+             (let ((out (with-current-buffer buf (buffer-string)))
+                   (code (process-exit-status proc)))
+               (kill-buffer buf)
+               (funcall callback (agent-session-hub--interpret-list
+                                  host-plist code out))))))
+      (error
+       (kill-buffer buf)
+       (funcall callback (cons 'error (error-message-string err)))))))
+
+;;;; Terminal size synchronisation (broker on Windows)
+
+(defun agent-session-hub--resize-message (cols rows)
+  "Return the broker control line that resizes its pty to COLS x ROWS."
+  (concat (string 0) (format "CCIH:RESIZE %d %d\n" cols rows)))
+
+(defun agent-session-hub--sync-size (process)
+  "Tell the broker of PROCESS the current size of its eat terminal.
+Nothing is sent when the size did not change since the last message."
+  (when (and (process-live-p process) (process-buffer process))
+    (with-current-buffer (process-buffer process)
+      (when (and (boundp 'eat-terminal) eat-terminal)
+        (let ((size (eat-term-size eat-terminal)))
+          (unless (equal size (process-get process 'agent-session-hub-size))
+            (process-put process 'agent-session-hub-size size)
+            (agent-session-hub--send-string
+             process
+             (agent-session-hub--resize-message (car size) (cdr size)))))))))
+
+(defun agent-session-hub--adjust-window-size (process windows)
+  "Resize eat's terminal for PROCESS in WINDOWS, then the broker pty.
+Return the size, as `eat--adjust-process-window-size' does."
+  (let ((size (eat--adjust-process-window-size process windows)))
+    (when size
+      (agent-session-hub--sync-size process))
+    size))
+
+;;;; Spawning
+
+(defun agent-session-hub--broker-js ()
+  "Return the readable broker script path, or signal a user error."
+  (let ((js (or agent-session-hub-broker-path
+                (expand-file-name "custom-lisp/ccih-pty-broker/broker.js"
+                                  user-emacs-directory))))
+    (unless (file-readable-p js)
+      (user-error "Broker script not found: %s (set `%s')"
+                  js 'agent-session-hub-broker-path))
+    js))
+
+(defun agent-session-hub--node-executable ()
+  "Return the absolute node executable, or signal a user error."
+  (or (and (file-name-absolute-p agent-session-hub-node-program)
+           (file-executable-p agent-session-hub-node-program)
+           agent-session-hub-node-program)
+      (executable-find agent-session-hub-node-program)
+      (user-error "Node.js not found: %s" agent-session-hub-node-program)))
+
+(defun agent-session-hub--ensure-windows-pty ()
+  "Load the optional helper that routes eat through a Windows launcher."
+  (require 'eat-windows-pty nil t))
+
+(defun agent-session-hub--broker-command (node js width height command)
+  "Return the argv that runs COMMAND inside the broker at WIDTH x HEIGHT.
+NODE is the node executable and JS the broker script.  COMMAND is a
+list (PROGRAM . ARGS)."
+  (append (list node js
+                "--cols" (number-to-string width)
+                "--rows" (number-to-string height)
+                "--")
+          command))
+
+(defun agent-session-hub--tmux-command (host-plist session)
+  "Return the argv that attaches to or creates SESSION on HOST-PLIST."
+  (unless (agent-session-hub--valid-session-name-p session)
+    (user-error "Invalid session name: %s" session))
+  (list (agent-session-hub--ssh-program) "-t"
+        (plist-get host-plist :destination)
+        (format "tmux new -A -s %s" session)))
+
+(defun agent-session-hub--spawn-broker (buffer name command)
+  "Run COMMAND (PROGRAM . ARGS) in BUFFER through the pty broker.
+The broker is started with the size of eat's terminal, and later eat
+resizes are forwarded.  The current buffer must be in `eat-mode'."
+  (let ((node (agent-session-hub--node-executable))
+        (js (agent-session-hub--broker-js))
+        (size nil))
+    (agent-session-hub--ensure-windows-pty)
+    ;; Force UTF-8 on the broker pipe; the locale default (for example
+    ;; cp932) would corrupt the byte stream.
+    (let ((coding-system-for-read 'utf-8-unix)
+          (coding-system-for-write 'utf-8-unix))
+      (cl-letf (((symbol-function 'eat--build-command)
+                 (lambda (cmd switches width height)
+                   (setq size (cons width height))
+                   (agent-session-hub--broker-command
+                    node js width height (cons cmd switches)))))
+        (eat-exec buffer name (car command) nil (cdr command))))
+    (when-let* ((proc (get-buffer-process buffer)))
+      (set-process-coding-system proc 'utf-8-unix 'utf-8-unix)
+      (process-put proc 'agent-session-hub-size size)
+      (process-put proc 'adjust-window-size-function
+                   #'agent-session-hub--adjust-window-size)
+      (when (fboundp 'my-ccib--filter)
+        (set-process-filter proc #'my-ccib--filter))
+      (when (fboundp 'my-ccib--clamp-current-buffer)
+        (advice-add 'char-width :around #'my-ccib--char-width-advice)
+        (with-current-buffer buffer (my-ccib--clamp-current-buffer))))))
+
+(defun agent-session-hub--spawn (buffer name command)
+  "Run COMMAND (PROGRAM . ARGS) in the eat BUFFER as process NAME."
+  (if (eq system-type 'windows-nt)
+      (agent-session-hub--spawn-broker buffer name command)
+    (eat-exec buffer name (car command) nil (cdr command))))
+
+(defun agent-session-hub--start (buffer host-plist session)
+  "Turn BUFFER into an eat buffer attached to SESSION on HOST-PLIST."
+  (with-current-buffer buffer
+    (unless (derived-mode-p 'eat-mode)
+      (eat-mode)))
+  (agent-session-hub--spawn
+   buffer (buffer-name buffer)
+   (agent-session-hub--tmux-command host-plist session)))
+
+;;;; Buffers
+
+(defvar-local agent-session-hub-buffer-session nil
+  "The `agent-session-hub-session' shown in this buffer, if any.")
+
+(defun agent-session-hub--buffer-name (host-plist session)
+  "Return the buffer name for SESSION on HOST-PLIST."
+  (format agent-session-hub-buffer-name-format
+          (plist-get host-plist :name) session))
+
+(defun agent-session-hub--buffer-live-p (buffer)
+  "Return non-nil when BUFFER runs a live process."
+  (and (buffer-live-p buffer)
+       (process-live-p (get-buffer-process buffer))))
+
+(defun agent-session-hub--open (host-plist session &optional display)
+  "Return a buffer showing SESSION on HOST-PLIST, starting it if needed.
+A buffer with a live process is reused; one whose process died is
+killed and replaced.  When DISPLAY is non-nil the buffer is shown
+before the process starts, so eat sizes the terminal to the window."
+  (let* ((name (agent-session-hub--buffer-name host-plist session))
+         (old (get-buffer name)))
+    (if (agent-session-hub--buffer-live-p old)
+        (progn (when display (pop-to-buffer old)) old)
+      (when old
+        (let ((kill-buffer-query-functions nil))
+          (kill-buffer old)))
+      (let ((buffer (get-buffer-create name)))
+        (when display (pop-to-buffer buffer))
+        (agent-session-hub--start buffer host-plist session)
+        (with-current-buffer buffer
+          (setq agent-session-hub-buffer-session
+                (agent-session-hub-session-create
+                 :host (plist-get host-plist :name)
+                 :destination (plist-get host-plist :destination)
+                 :name session)))
+        buffer))))
+
+;;;; Commands
+
+(defun agent-session-hub--candidates ()
+  "Return an alist of \"HOST:SESSION\" strings and session records.
+Unreachable hosts are reported with a message and skipped."
+  (let (result)
+    (dolist (host (agent-session-hub--hosts))
+      (let ((reply (agent-session-hub--list-sync host)))
+        (if (eq (car reply) 'ok)
+            (dolist (s (cdr reply))
+              (push (cons (format "%s:%s" (plist-get host :name)
+                                  (agent-session-hub-session-name s))
+                          s)
+                    result))
+          (agent-session-hub--message "%s: %s"
+                   (plist-get host :name) (cdr reply)))))
+    (nreverse result)))
+
+(defun agent-session-hub--resolve-target (input candidates)
+  "Resolve INPUT to (HOST-PLIST . SESSION-NAME).
+CANDIDATES is the alist from `agent-session-hub--candidates'.  INPUT is
+a candidate, or HOST:NAME, or a bare NAME of a new session."
+  (if-let* ((hit (assoc input candidates)))
+      (cons (agent-session-hub--host-by-name
+             (agent-session-hub-session-host (cdr hit)))
+            (agent-session-hub-session-name (cdr hit)))
+    (let ((hosts (agent-session-hub--hosts)))
+      (cond
+       ((string-match "\\`\\([^:]+\\):\\(.+\\)\\'" input)
+        (cons (agent-session-hub--host-by-name (match-string 1 input))
+              (match-string 2 input)))
+       ((null hosts) (user-error "No hosts configured"))
+       ((null (cdr hosts)) (cons (car hosts) input))
+       (t (cons (agent-session-hub--host-by-name
+                 (completing-read
+                  "Host: " (mapcar (lambda (h) (plist-get h :name)) hosts)
+                  nil t))
+                input))))))
+
+;;;###autoload
+(defun agent-session-hub-open (input &optional candidates)
+  "Open a remote tmux session in an eat buffer.
+INPUT is chosen among the sessions of all hosts; a name that does not
+exist yet creates a new session.  CANDIDATES is the alist from
+`agent-session-hub--candidates', fetched when nil."
+  (interactive
+   (let ((candidates (agent-session-hub--candidates)))
+     (list (completing-read "Session (or new name): "
+                            (mapcar #'car candidates))
+           candidates)))
+  (let ((target (agent-session-hub--resolve-target
+                 input (or candidates (agent-session-hub--candidates)))))
+    (agent-session-hub--open (car target) (cdr target) t)))
+
+(defun agent-session-hub--restorable-p (session)
+  "Return non-nil when SESSION passes `agent-session-hub-restore-filter'."
+  (let ((filter agent-session-hub-restore-filter))
+    (cond ((null filter) t)
+          ((stringp filter)
+           (string-match-p filter (agent-session-hub-session-name session)))
+          (t (funcall filter session)))))
+
+(defun agent-session-hub--schedule (seconds function)
+  "Call FUNCTION after SECONDS."
+  (run-with-timer seconds nil function))
+
+(defun agent-session-hub--restore-host (host-plist attempt)
+  "Restore the sessions of HOST-PLIST; ATTEMPT counts from 0.
+Retry later while the host is unreachable, then give up."
+  (agent-session-hub--list-async
+   host-plist
+   (lambda (reply)
+     (pcase (car reply)
+       ('ok
+        (let ((opened 0))
+          (dolist (s (cdr reply))
+            (when (agent-session-hub--restorable-p s)
+              (condition-case err
+                  (progn (agent-session-hub--open
+                          host-plist (agent-session-hub-session-name s))
+                         (cl-incf opened))
+                (error (agent-session-hub--message "%s:%s: %s"
+                                (plist-get host-plist :name)
+                                (agent-session-hub-session-name s)
+                                (error-message-string err))))))
+          (agent-session-hub--message "%s: restored %d session(s)"
+                   (plist-get host-plist :name) opened)))
+       (_
+        (if (< attempt agent-session-hub-retry-count)
+            (agent-session-hub--schedule
+             agent-session-hub-retry-interval
+             (lambda ()
+               (agent-session-hub--restore-host host-plist (1+ attempt))))
+          (agent-session-hub--message "%s unreachable after %d attempts, \
+giving up (%s)"
+                   (plist-get host-plist :name) (1+ attempt)
+                   (cdr reply))))))))
+
+;;;###autoload
+(defun agent-session-hub-restore-all ()
+  "Open every remote tmux session of every host in its own eat buffer.
+Runs asynchronously.  An unreachable host is retried
+`agent-session-hub-retry-count' times, `agent-session-hub-retry-interval'
+seconds apart, and then given up with a message."
+  (interactive)
+  (dolist (host (agent-session-hub--hosts))
+    (agent-session-hub--restore-host host 0)))
+
+;;;###autoload
+(defun agent-session-hub-maybe-restore-on-startup ()
+  "Run `agent-session-hub-restore-all' when the option asks for it."
+  (when agent-session-hub-restore-on-startup
+    (agent-session-hub-restore-all)))
+
+;;;###autoload
+(defun agent-session-hub-install-terminfo (host)
+  "Install eat's terminfo entry on the remote HOST (a host name).
+The entry is piped to `tic' over ssh, so the remote needs `tic'."
+  (interactive
+   (list (completing-read "Install eat terminfo on: "
+                          (mapcar (lambda (h) (plist-get h :name))
+                                  (agent-session-hub--hosts))
+                          nil t)))
+  (let* ((host-plist (agent-session-hub--host-by-name host))
+         (lib (or (locate-library "eat") (user-error "eat not found")))
+         (ti (expand-file-name "eat.ti" (file-name-directory lib)))
+         (coding-system-for-write 'utf-8-unix)
+         (status nil)
+         (output nil))
+    (unless (file-readable-p ti)
+      (user-error "eat.ti not found: %s" ti))
+    (with-temp-buffer
+      (insert-file-contents ti)
+      (let ((out (generate-new-buffer " *ash-tic*")))
+        (setq status (call-process-region
+                      (point-min) (point-max)
+                      (agent-session-hub--ssh-program) nil out nil
+                      "-o" "BatchMode=yes"
+                      (plist-get host-plist :destination)
+                      "tic -x -o ~/.terminfo -"))
+        (setq output (with-current-buffer out (buffer-string)))
+        (kill-buffer out)))
+    (if (eq status 0)
+        (agent-session-hub--message "terminfo installed on %s" host)
+      (user-error "Installing terminfo on %s failed (%s): %s"
+                  host status (string-trim output)))))
+
+(provide 'agent-session-hub)
+;;; agent-session-hub.el ends here
