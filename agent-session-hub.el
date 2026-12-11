@@ -29,9 +29,7 @@
 (require 'subr-x)
 (require 'eat)
 
-(declare-function my-ccib--filter "my-claude-code-ide-broker")
-(declare-function my-ccib--char-width-advice "my-claude-code-ide-broker")
-(declare-function my-ccib--clamp-current-buffer "my-claude-code-ide-broker")
+(declare-function agent-session-hub-local-restore "agent-session-hub-local")
 
 ;;;; Customization
 
@@ -99,6 +97,12 @@ returns non-nil to restore it."
 (defcustom agent-session-hub-buffer-name-format "*ash:%s:%s*"
   "Format of buffer names; arguments are the host name and session name."
   :type 'string
+  :group 'agent-session-hub)
+
+(defcustom agent-session-hub-restore-local t
+  "Non-nil means `agent-session-hub-restore-all' also relaunches local agents.
+Local agents are those recorded by `agent-session-hub-local-start'."
+  :type 'boolean
   :group 'agent-session-hub)
 
 (defcustom agent-session-hub-restore-on-startup nil
@@ -299,14 +303,16 @@ Return the size, as `eat--adjust-process-window-size' does."
   "Load the optional helper that routes eat through a Windows launcher."
   (require 'eat-windows-pty nil t))
 
-(defun agent-session-hub--broker-command (node js width height command)
+(defun agent-session-hub--broker-command (node js width height command
+                                               &optional cwd)
   "Return the argv that runs COMMAND inside the broker at WIDTH x HEIGHT.
 NODE is the node executable and JS the broker script.  COMMAND is a
-list (PROGRAM . ARGS)."
+list (PROGRAM . ARGS).  A non-nil CWD becomes the broker's --cwd."
   (append (list node js
                 "--cols" (number-to-string width)
-                "--rows" (number-to-string height)
-                "--")
+                "--rows" (number-to-string height))
+          (and cwd (list "--cwd" cwd))
+          (list "--")
           command))
 
 (defun agent-session-hub--tmux-command (host-plist session)
@@ -317,10 +323,11 @@ list (PROGRAM . ARGS)."
         (plist-get host-plist :destination)
         (format "tmux new -A -s %s" session)))
 
-(defun agent-session-hub--spawn-broker (buffer name command)
+(defun agent-session-hub--spawn-broker (buffer name command &optional cwd)
   "Run COMMAND (PROGRAM . ARGS) in BUFFER through the pty broker.
 The broker is started with the size of eat's terminal, and later eat
-resizes are forwarded.  The current buffer must be in `eat-mode'."
+resizes are forwarded.  A non-nil CWD is the working directory of
+COMMAND.  The current buffer must be in `eat-mode'."
   (let ((node (agent-session-hub--node-executable))
         (js (agent-session-hub--broker-js))
         (size nil))
@@ -333,24 +340,23 @@ resizes are forwarded.  The current buffer must be in `eat-mode'."
                  (lambda (cmd switches width height)
                    (setq size (cons width height))
                    (agent-session-hub--broker-command
-                    node js width height (cons cmd switches)))))
+                    node js width height (cons cmd switches) cwd))))
         (eat-exec buffer name (car command) nil (cdr command))))
     (when-let* ((proc (get-buffer-process buffer)))
       (set-process-coding-system proc 'utf-8-unix 'utf-8-unix)
       (process-put proc 'agent-session-hub-size size)
       (process-put proc 'adjust-window-size-function
                    #'agent-session-hub--adjust-window-size)
-      (when (fboundp 'my-ccib--filter)
-        (set-process-filter proc #'my-ccib--filter))
-      (when (fboundp 'my-ccib--clamp-current-buffer)
-        (advice-add 'char-width :around #'my-ccib--char-width-advice)
-        (with-current-buffer buffer (my-ccib--clamp-current-buffer))))))
+      (agent-session-hub--install-filter proc))))
 
-(defun agent-session-hub--spawn (buffer name command)
-  "Run COMMAND (PROGRAM . ARGS) in the eat BUFFER as process NAME."
+(defun agent-session-hub--spawn (buffer name command &optional cwd)
+  "Run COMMAND (PROGRAM . ARGS) in the eat BUFFER as process NAME.
+A non-nil CWD is the working directory of COMMAND."
   (if (eq system-type 'windows-nt)
-      (agent-session-hub--spawn-broker buffer name command)
-    (eat-exec buffer name (car command) nil (cdr command))))
+      (agent-session-hub--spawn-broker buffer name command cwd)
+    (let ((default-directory (if cwd (file-name-as-directory cwd)
+                               default-directory)))
+      (eat-exec buffer name (car command) nil (cdr command)))))
 
 (defun agent-session-hub--start (buffer host-plist session)
   "Turn BUFFER into an eat buffer attached to SESSION on HOST-PLIST."
@@ -360,6 +366,104 @@ resizes are forwarded.  The current buffer must be in `eat-mode'."
   (agent-session-hub--spawn
    buffer (buffer-name buffer)
    (agent-session-hub--tmux-command host-plist session)))
+
+;;;; Output filter and wide characters
+
+;; Eat's `eat--t-write' loops forever (and grows memory) when a
+;; double-width character arrives with one free column left.  Clamping
+;; `char-width' to 1 avoids the loop but makes eat place wide characters
+;; in one column while ConPTY and tmux use two, so cursor movements that
+;; skip the second cell show up as inserted spaces.
+;;
+;; Hub buffers keep the real width instead and prevent the loop by
+;; feeding eat the way a real terminal behaves: a wide character that
+;; does not fit in the last column wraps to the next line.  This cannot
+;; be done by advising `eat--t-write' because eat is native-compiled
+;; and its internal calls bypass advice, so hub buffers use their own
+;; process filter that splits the output around wide characters.
+
+(defconst agent-session-hub--filter-interval 0.02
+  "Seconds between processing of queued broker output.")
+
+(defvar-local agent-session-hub--queue nil
+  "Output chunks of this buffer's process, newest first.")
+
+(defvar-local agent-session-hub--timer nil
+  "Pending timer that processes `agent-session-hub--queue'.")
+
+(defun agent-session-hub--feed-wide (terminal str)
+  "Feed STR to TERMINAL, wrapping wide characters that do not fit.
+STR must contain at least one character wider than one column."
+  (let* ((disp (eat--t-term-display terminal))
+         (cursor (eat--t-disp-cursor disp))
+         (pos 0)
+         (end (length str)))
+    (while (< pos end)
+      (let ((next pos)
+            (w 1))
+        ;; Plain run up to the next wide character.
+        (while (and (< next end)
+                    (<= (setq w (char-width (aref str next))) 1))
+          (cl-incf next))
+        (when (> next pos)
+          (eat-term-process-output terminal (substring str pos next)))
+        (when (< next end)
+          (let ((width (eat--t-disp-width disp)))
+            (when (<= w width)
+              ;; Pad the last column so eat wraps before the character.
+              (when (and (null (eat--t-term-parser-state terminal))
+                         (= (eat--t-cur-x cursor) width))
+                (eat-term-process-output terminal " "))
+              (eat-term-process-output
+               terminal (substring str next (1+ next))))))
+        (setq pos (1+ next))))))
+
+(defun agent-session-hub--process-output (terminal output)
+  "Process OUTPUT on TERMINAL without letting wide characters hang eat."
+  (if (string-match-p "[^\0-\x7f]" output)
+      (agent-session-hub--feed-wide terminal output)
+    (eat-term-process-output terminal output)))
+
+(defun agent-session-hub--drain (buffer)
+  "Process the queued output of BUFFER and redisplay its terminal."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when agent-session-hub--timer
+        (cancel-timer agent-session-hub--timer)
+        (setq agent-session-hub--timer nil))
+      (when (and agent-session-hub--queue eat-terminal)
+        (let ((inhibit-read-only t)
+              (inhibit-modification-hooks t)
+              (inhibit-quit t)
+              (buffer-undo-list t)
+              (chunks (nreverse agent-session-hub--queue)))
+          (setq agent-session-hub--queue nil)
+          (save-restriction
+            (widen)
+            (dolist (chunk chunks)
+              (agent-session-hub--process-output eat-terminal chunk))
+            (eat-term-redisplay eat-terminal)))))))
+
+(defun agent-session-hub--filter (process output)
+  "Process filter for hub buffers: queue OUTPUT of PROCESS and drain later."
+  (let ((buffer (process-buffer process)))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (push output agent-session-hub--queue)
+        (unless agent-session-hub--timer
+          (setq agent-session-hub--timer
+                (run-with-timer agent-session-hub--filter-interval nil
+                                #'agent-session-hub--drain buffer)))))))
+
+(defun agent-session-hub--sentinel (process message)
+  "Flush queued output of PROCESS, then run eat's sentinel with MESSAGE."
+  (agent-session-hub--drain (process-buffer process))
+  (eat--sentinel process message))
+
+(defun agent-session-hub--install-filter (process)
+  "Route the output and exit of PROCESS through the hub's own handlers."
+  (set-process-filter process #'agent-session-hub--filter)
+  (set-process-sentinel process #'agent-session-hub--sentinel))
 
 ;;;; Buffers
 
@@ -505,7 +609,10 @@ Runs asynchronously.  An unreachable host is retried
 seconds apart, and then given up with a message."
   (interactive)
   (dolist (host (agent-session-hub--hosts))
-    (agent-session-hub--restore-host host 0)))
+    (agent-session-hub--restore-host host 0))
+  (when (and agent-session-hub-restore-local
+             (require 'agent-session-hub-local nil t))
+    (agent-session-hub-local-restore)))
 
 ;;;###autoload
 (defun agent-session-hub-maybe-restore-on-startup ()
