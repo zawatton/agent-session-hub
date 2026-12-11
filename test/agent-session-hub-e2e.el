@@ -12,13 +12,14 @@
 
 (defconst ash-e2e--prefix "ash-e2e-")
 
-(defvar ash-e2e--host
-  (or (getenv "ASH_TEST_HOST") (error "ASH_TEST_HOST is not set")))
+(defvar ash-e2e--host (getenv "ASH_TEST_HOST")
+  "Ssh destination of the test host; nil for scenarios that need none.")
 
 (defvar ash-e2e--sessions nil "Probe sessions created by this run.")
 
-(setq agent-session-hub-hosts (list (cons "e2e" ash-e2e--host))
-      agent-session-hub-restore-filter (concat "\\`" ash-e2e--prefix)
+(when ash-e2e--host
+  (setq agent-session-hub-hosts (list (cons "e2e" ash-e2e--host))))
+(setq agent-session-hub-restore-filter (concat "\\`" ash-e2e--prefix)
       agent-session-hub-retry-count 2
       agent-session-hub-retry-interval 2)
 (when-let* ((js (getenv "ASH_BROKER_PATH")))
@@ -170,7 +171,10 @@
   (let ((ok nil))
     (unwind-protect
         (condition-case err
-            (progn (funcall (intern (format "ash-e2e-%s" scenario)))
+            (progn (unless (or ash-e2e--host
+                               (string-prefix-p "local" (symbol-name scenario)))
+                     (error "ASH_TEST_HOST is not set"))
+                   (funcall (intern (format "ash-e2e-%s" scenario)))
                    (setq ok t))
           (error (ash-e2e--log "FAILED: %s" (error-message-string err))))
       (ignore-errors (ash-e2e--cleanup)))
