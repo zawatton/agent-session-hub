@@ -99,6 +99,18 @@ returns non-nil to restore it."
   :type 'string
   :group 'agent-session-hub)
 
+(defcustom agent-session-hub-reconnect-delay 15
+  "Seconds before reattaching a remote session whose ssh dropped.
+nil disables reconnection."
+  :type '(choice (const :tag "Never" nil) number))
+
+(defcustom agent-session-hub-ambiguous-width 1
+  "Column width of East Asian ambiguous characters in hub buffers.
+Agents and tmux count box drawing, `…' and `●' as one column, but a
+Japanese language environment makes Emacs count them as two, which
+breaks the terminal layout.  nil keeps Emacs's global widths."
+  :type '(choice (const :tag "Keep global widths" nil) natnum))
+
 (defcustom agent-session-hub-restore-local t
   "Non-nil means `agent-session-hub-restore-all' also relaunches local agents.
 Local agents are those recorded by `agent-session-hub-local-start'."
@@ -359,9 +371,31 @@ COMMAND.  The current buffer must be in `eat-mode'."
                    #'agent-session-hub--adjust-window-size)
       (agent-session-hub--install-filter proc))))
 
+(defvar ambiguous-width-chars)
+
+(defun agent-session-hub--set-char-widths ()
+  "Give the current buffer its own ambiguous-character widths.
+See `agent-session-hub-ambiguous-width'."
+  (when agent-session-hub-ambiguous-width
+    (let ((table (copy-sequence char-width-table)))
+      ;; A char-table since Emacs 30, a list of ranges before.
+      (if (char-table-p ambiguous-width-chars)
+          (map-char-table
+           (lambda (range value)
+             (when value
+               (set-char-table-range table range
+                                     agent-session-hub-ambiguous-width)))
+           ambiguous-width-chars)
+        (dolist (range ambiguous-width-chars)
+          (set-char-table-range table range
+                                agent-session-hub-ambiguous-width)))
+      (setq-local char-width-table table))))
+
 (defun agent-session-hub--spawn (buffer name command &optional cwd)
   "Run COMMAND (PROGRAM . ARGS) in the eat BUFFER as process NAME.
 A non-nil CWD is the working directory of COMMAND."
+  (with-current-buffer buffer
+    (agent-session-hub--set-char-widths))
   (if (eq system-type 'windows-nt)
       (agent-session-hub--spawn-broker buffer name command cwd)
     (let ((default-directory (if cwd (file-name-as-directory cwd)
@@ -465,10 +499,45 @@ STR must contain at least one character wider than one column."
                 (run-with-timer agent-session-hub--filter-interval nil
                                 #'agent-session-hub--drain buffer)))))))
 
+(defun agent-session-hub--reconnect-p (buffer status code)
+  "Return non-nil if a process of BUFFER that ended with STATUS and CODE
+was a remote attach whose connection dropped.  ssh exits with code 255
+for its own errors; a tmux session that the user ended or detached
+exits otherwise and is left alone."
+  (and agent-session-hub-reconnect-delay
+       (eq status 'exit)
+       (eql code 255)
+       (buffer-live-p buffer)
+       (buffer-local-value 'agent-session-hub-buffer-session buffer)))
+
+(defun agent-session-hub--reconnect (buffer)
+  "Reattach the remote session of BUFFER in place, unless it is live."
+  (when (and (buffer-live-p buffer)
+             (not (agent-session-hub--buffer-live-p buffer)))
+    (let* ((session (buffer-local-value 'agent-session-hub-buffer-session
+                                        buffer))
+           (host (and session
+                      (agent-session-hub--host-by-name
+                       (agent-session-hub-session-host session)))))
+      (when host
+        (agent-session-hub--message "reconnecting %s" (buffer-name buffer))
+        (agent-session-hub--start buffer host
+                                  (agent-session-hub-session-name session))))))
+
 (defun agent-session-hub--sentinel (process message)
-  "Flush queued output of PROCESS, then run eat's sentinel with MESSAGE."
+  "Flush queued output of PROCESS, then run eat's sentinel with MESSAGE.
+A dropped connection is reattached after
+`agent-session-hub-reconnect-delay' seconds; a failed attempt drops
+again and retries the same way."
   (agent-session-hub--drain (process-buffer process))
-  (eat--sentinel process message))
+  (eat--sentinel process message)
+  (when (agent-session-hub--reconnect-p (process-buffer process)
+                                        (process-status process)
+                                        (process-exit-status process))
+    (let ((buffer (process-buffer process)))
+      (agent-session-hub--schedule
+       agent-session-hub-reconnect-delay
+       (lambda () (agent-session-hub--reconnect buffer))))))
 
 (defun agent-session-hub--install-filter (process)
   "Route the output and exit of PROCESS through the hub's own handlers."

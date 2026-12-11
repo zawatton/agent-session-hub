@@ -67,6 +67,40 @@ whose car collects them)."
                  '("node" "b.js" "--cols" "132" "--rows" "41"
                    "--" "ssh" "-t" "h" "tmux"))))
 
+(ert-deftest agent-session-hub-test-ambiguous-width-buffer-local ()
+  "Ambiguous characters are narrow in a hub buffer and unchanged elsewhere."
+  (let ((cjk-ambiguous-chars-are-wide t)
+        (char-width-table (copy-sequence char-width-table))
+        (buf (generate-new-buffer " *ash-width*")))
+    (set-char-table-range char-width-table ?\u2500 2)
+    (unwind-protect
+        (progn
+          (with-current-buffer buf
+            (agent-session-hub--set-char-widths)
+            (should (= (char-width ?\u2500) 1))
+            (should (= (char-width ?\u2026) 1))
+            (should (= (char-width ?\u67ff) 2)))
+          (should (= (char-width ?\u2500) 2)))
+      (kill-buffer buf))))
+
+(ert-deftest agent-session-hub-test-reconnect-only-on-ssh-error ()
+  "Only an ssh error (255) in a hub buffer triggers a reconnect."
+  (let ((buf (generate-new-buffer " *ash-reconnect*"))
+        (agent-session-hub-reconnect-delay 15))
+    (unwind-protect
+        (progn
+          (should-not (agent-session-hub--reconnect-p buf 'exit 255))
+          (with-current-buffer buf
+            (setq agent-session-hub-buffer-session
+                  (agent-session-hub-session-create :host "h" :name "s")))
+          (should (agent-session-hub--reconnect-p buf 'exit 255))
+          (should-not (agent-session-hub--reconnect-p buf 'exit 0))
+          (should-not (agent-session-hub--reconnect-p buf 'signal 9))
+          (let ((agent-session-hub-reconnect-delay nil))
+            (should-not (agent-session-hub--reconnect-p buf 'exit 255))))
+      (kill-buffer buf))
+    (should-not (agent-session-hub--reconnect-p buf 'exit 255))))
+
 (ert-deftest agent-session-hub-test-broker-cwd-upcases-drive ()
   "A lower-case drive letter in the cwd reaches the broker upper-cased."
   (should (equal (agent-session-hub--broker-command
