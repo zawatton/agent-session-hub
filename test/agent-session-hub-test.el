@@ -67,6 +67,14 @@ whose car collects them)."
                  '("node" "b.js" "--cols" "132" "--rows" "41"
                    "--" "ssh" "-t" "h" "tmux"))))
 
+(ert-deftest agent-session-hub-test-broker-cwd-upcases-drive ()
+  "A lower-case drive letter in the cwd reaches the broker upper-cased."
+  (should (equal (agent-session-hub--broker-command
+                  "node" "b.js" 80 24 '("claude") "d:/work/proj")
+                 '("node" "b.js" "--cols" "80" "--rows" "24"
+                   "--cwd" "D:/work/proj" "--" "claude")))
+  (should (equal (agent-session-hub--native-dir "/home/u") "/home/u")))
+
 (ert-deftest agent-session-hub-test-spawn-size-uses-eat-size ()
   "The broker gets the size eat computed when it builds the command."
   (let (argv (buf (generate-new-buffer " *ash-spawn*")))

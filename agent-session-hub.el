@@ -311,9 +311,19 @@ list (PROGRAM . ARGS).  A non-nil CWD becomes the broker's --cwd."
   (append (list node js
                 "--cols" (number-to-string width)
                 "--rows" (number-to-string height))
-          (and cwd (list "--cwd" cwd))
+          (and cwd (list "--cwd" (agent-session-hub--native-dir cwd)))
           (list "--")
           command))
+
+(defun agent-session-hub--native-dir (dir)
+  "Return DIR with an upper-case Windows drive letter.
+Emacs writes the drive letter of an expanded name in lower case, but
+agents key per-directory state (trust, sessions) by the directory
+spelled with an upper-case drive, so \"d:/x\" would look like a new,
+untrusted project with no sessions to resume."
+  (if (string-match-p "\\`[a-z]:" dir)
+      (concat (upcase (substring dir 0 1)) (substring dir 1))
+    dir))
 
 (defun agent-session-hub--tmux-command (host-plist session)
   "Return the argv that attaches to or creates SESSION on HOST-PLIST."
