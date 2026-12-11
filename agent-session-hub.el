@@ -449,6 +449,7 @@ A non-nil CWD is the working directory of COMMAND."
     (agent-session-hub--set-char-widths)
     (agent-session-hub--set-line-display)
     (agent-session-hub--set-faint-face)
+    (setq agent-session-hub--hub-buffer t)
     (agent-session-hub--init-evil-state))
   (if (eq system-type 'windows-nt)
       (agent-session-hub--spawn-broker buffer name command cwd)
@@ -596,6 +597,35 @@ output, so it must not be pulled back to the cursor."
   "Non-nil once the buffer was put in evil's initial state.")
 
 (declare-function evil-change-to-initial-state "evil-core")
+
+(defvar-local agent-session-hub--hub-buffer nil
+  "Non-nil in buffers whose terminal the hub set up.")
+
+(declare-function evil-state-property "evil-common")
+
+(defun agent-session-hub--evil-cursor-type (spec)
+  "Return the `cursor-type' that evil cursor SPEC asks for, or `t'.
+Colours are ignored: setting the cursor colour is a frame-wide change."
+  (let ((specs (if (and (listp spec) (null (cdr-safe (last spec))))
+                   spec
+                 (list spec)))
+        (type t))
+    (dolist (s specs type)
+      (unless (or (stringp s) (functionp s))
+        (setq type s)))))
+
+(defun agent-session-hub--evil-cursor (&rest _)
+  "Restore evil's cursor shape after eat set the terminal's cursor.
+Agents switch the terminal cursor (often to hidden) on each redraw,
+which replaced evil's insert-state bar with a box or no cursor."
+  (when (and agent-session-hub--hub-buffer
+             (bound-and-true-p evil-local-mode)
+             (fboundp 'evil-state-property))
+    (setq-local cursor-type
+                (agent-session-hub--evil-cursor-type
+                 (evil-state-property evil-state :cursor t)))))
+
+(advice-add 'eat--set-cursor :after #'agent-session-hub--evil-cursor)
 
 (defun agent-session-hub--init-evil-state ()
   "Put a new hub buffer in evil's initial state for its mode, once.

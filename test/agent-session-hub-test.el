@@ -155,6 +155,14 @@ even when it had drifted away before."
     (let ((evil-local-mode nil))
       (should (agent-session-hub--typing-state-p)))))
 
+(ert-deftest agent-session-hub-test-evil-cursor-type ()
+  "Evil cursor specs map to a cursor type without colours."
+  (should (equal (agent-session-hub--evil-cursor-type '(bar . 2)) '(bar . 2)))
+  (should (eq (agent-session-hub--evil-cursor-type 'box) 'box))
+  (should (eq (agent-session-hub--evil-cursor-type '("red" box)) 'box))
+  (should (eq (agent-session-hub--evil-cursor-type nil) t))
+  (should (eq (agent-session-hub--evil-cursor-type '("red")) t)))
+
 (ert-deftest agent-session-hub-test-broker-cwd-upcases-drive ()
   "A lower-case drive letter in the cwd reaches the broker upper-cased."
   (should (equal (agent-session-hub--broker-command
