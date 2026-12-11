@@ -1,0 +1,25 @@
+● The diff looks fine, and binary patches still get full names as before. You asked me to push, so once it's applied and verified I'll commit and push.
+
+● Bash(S=/home/user/.cache/tmp/claude-1000/s/116709190004/scratchpad; cd $S/lane-fi && git diff > $S/lane-fi.patch && cp test/diff-full-index.sh $S/
+      && cd /home…)
+  ⎿  1
+     launched
+  ⎿  1 file changed (binary, mode only, too large, or hidden by a Read rule)
+     ~/Cowork/Notes/handoff/nelisp-startup-speed_g5-gap_2026-11-29/everyday-ops5-2026-12-09/out/r112-a2-nav-nl.out.err
+
+● Bash(P=/home/user/.cache/tmp/claude-1000/s/265038665709/scratchpad/suite; done_all(){ for l in 18 19 20 21 x23 fz uc rw; do grep -q "LANE DONE
+      $l\$" $P/summar…)
+  ⎿  Running in the background (↓ to manage)
+
+  Bash(. /home/user/.cache/tmp/claude-1000/s/265038665709/scratchpad/env.sh; export NGIT_NELISP NGIT_NELISP_ROOT;
+      S=/home/user/.cache/tmp/claude-1000/s/1…)
+  ⎿  Running… (10s · timeout 10m)
+     (ctrl+b twice to run in background)
+
+✢ Propagating… (22s · ↓ 1.5k tokens)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 1 shell · esc to interrupt · ↓ to manage                                               ✔ Update installed · /restart to apply
+

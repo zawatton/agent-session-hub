@@ -1,0 +1,17 @@
+● I'll run the build now.
+
+● Bash(make compile)
+  ⎿  Running…
+
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ Bash command                                                                 │
+│                                                                              │
+│   make compile                                                               │
+│   Build the package                                                          │
+│                                                                              │
+│ Do you want to proceed?                                                      │
+│ ❯ 1. Yes                                                                     │
+│   2. Yes, and don't ask again for make commands in /home/user/project        │
+│   3. No, and tell Claude what to do differently (esc)                        │
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯

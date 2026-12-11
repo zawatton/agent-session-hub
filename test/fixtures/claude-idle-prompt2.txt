@@ -1,0 +1,25 @@
+● Bash(L=/dev/shm/claude-luna-undo; date +%T; ls -l $L/DONE-r77 $L/report-r77.md 2>&1 | head -2; ls -lt $L/r77 | head -5; grep 'mode-line-eval'
+      $L/r77/alloc.txt; tail…)
+  ⎿  12:34:22
+     ls: cannot access '/dev/shm/claude-luna-undo/DONE-r77': No such file or directory
+     ls: cannot access '/dev/shm/claude-luna-undo/report-r77.md': No such file or directory
+     … +15 lines (ctrl+o to expand)
+
+● Bash(L=/dev/shm/claude-luna-undo; grep -niE 'hour|budget|stop|time limit|minutes' $L/brief-r77.md | head; grep -c 'PROBE\|ALLOC-READY\|AB-READY'
+      $L/r77/luna.log; ls…)
+  ⎿  62:Touch a marker, then wait for the `stamp` line to change. Each service waits for the runtime dump to be stable for 30 s. Wait up to 25 minutes
+     before concluding a service is down. You cannot start Xvfb yourself.
+     78:  - service scripts, `.stop` files, `$R/*.sh` or `$R/a-src.tar`;
+     … +3 lines (ctrl+o to expand)
+
+● r77 has been running for about 5.5 hours. Real-config mode-line evaluation has improved somewhat, from around 16 ms to 13.5 ms. The log is still being
+  updated, so it isn't stuck. The brief has no time limit, so if no report has arrived by around 14:30, I'll stop Luna myself and evaluate the changes so
+  far.
+
+✻ Baked for 9s · done 12.34 · 2 shells still running
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 進めて
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on · 2 shells · ↓ to manage                                              ✔ Update installed · /restart to apply◎ /goal active (2d)
+

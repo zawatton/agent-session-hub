@@ -1,0 +1,7 @@
+• Reading the failing test and tracing the caller.
+
+• Working (42s • esc to interrupt)
+
+› Find and fix a bug in @filename
+
+  100% context left · ? for shortcuts

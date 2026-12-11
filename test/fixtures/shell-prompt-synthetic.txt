@@ -1,0 +1,3 @@
+total 8
+drwxr-xr-x 2 user user 4096 Dec 11 12:00 .
+user@host:~/project$
