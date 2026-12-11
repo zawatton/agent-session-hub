@@ -127,6 +127,20 @@ even when it had drifted away before."
     (should-not word-wrap)
     (should truncate-lines)))
 
+(ert-deftest agent-session-hub-test-list-deadline-kills-stalled ()
+  "A listing still running at its deadline is killed and reported."
+  (let* ((reply nil)
+         (agent-session-hub-list-timeout 0.5)
+         (agent-session-hub-ssh-program
+          (expand-file-name invocation-name invocation-directory)))
+    (cl-letf (((symbol-function 'agent-session-hub--list-args)
+               (lambda (_) (list "-Q" "--batch" "--eval" "(sleep-for 30)"))))
+      (agent-session-hub--list-async '(:name "h" :destination "d")
+                                     (lambda (r) (setq reply r)))
+      (with-timeout (10 nil)
+        (while (not reply) (accept-process-output nil 0.1)))
+      (should (eq (car reply) 'error)))))
+
 (ert-deftest agent-session-hub-test-broker-cwd-upcases-drive ()
   "A lower-case drive letter in the cwd reaches the broker upper-cased."
   (should (equal (agent-session-hub--broker-command

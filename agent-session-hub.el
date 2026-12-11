@@ -73,9 +73,18 @@ custom-lisp directory of `user-emacs-directory'."
   :type 'integer
   :group 'agent-session-hub)
 
-(defcustom agent-session-hub-retry-count 5
+(defcustom agent-session-hub-list-timeout 20
+  "Seconds after which a session listing that has not finished is killed.
+Right after a reboot the network can accept a connection and then
+stall, which `agent-session-hub-connect-timeout' does not cover; the
+killed listing counts as a failed attempt and is retried."
+  :type 'number
+  :group 'agent-session-hub)
+
+(defcustom agent-session-hub-retry-count 30
   "How many times `agent-session-hub-restore-all' retries a host.
-The retries come after the first attempt."
+The retries come after the first attempt.  The default covers a few
+minutes, as the network may take that long after a reboot."
   :type 'integer
   :group 'agent-session-hub)
 
@@ -248,12 +257,23 @@ Return (ok . SESSIONS) or (error . MESSAGE)."
              host-plist code (buffer-string)))
         (error (cons 'error (error-message-string err)))))))
 
+(defun agent-session-hub--with-deadline (seconds process)
+  "Kill PROCESS if it is still running after SECONDS; return PROCESS.
+Killing it runs its sentinel as for any other failure."
+  (run-with-timer seconds nil
+                  (lambda ()
+                    (when (process-live-p process)
+                      (delete-process process))))
+  process)
+
 (defun agent-session-hub--list-async (host-plist callback)
   "List the sessions of HOST-PLIST without blocking.
 Call CALLBACK with (ok . SESSIONS) or (error . MESSAGE) when done."
   (let ((buf (generate-new-buffer " *ash-list*")))
     (condition-case err
-        (make-process
+        (agent-session-hub--with-deadline
+         agent-session-hub-list-timeout
+         (make-process
          :name "ash-list" :buffer buf :noquery t
          :connection-type 'pipe :coding 'utf-8-unix
          :command (cons (agent-session-hub--ssh-program)
@@ -265,7 +285,7 @@ Call CALLBACK with (ok . SESSIONS) or (error . MESSAGE) when done."
                    (code (process-exit-status proc)))
                (kill-buffer buf)
                (funcall callback (agent-session-hub--interpret-list
-                                  host-plist code out))))))
+                                  host-plist code out)))))))
       (error
        (kill-buffer buf)
        (funcall callback (cons 'error (error-message-string err)))))))
