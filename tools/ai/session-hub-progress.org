@@ -25,7 +25,7 @@ cmd: make test SELECTOR=agent-session-hub-test-parse
 cmd: make test SELECTOR=agent-session-hub-test-buffer
 
 ** S2.3 No host, user or path is hard-coded in the package
-cmd: ! grep -nE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|[A-Za-z]:/|madblack' agent-session-hub.el
+cmd: test -f agent-session-hub.el && ! grep -nE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|[A-Za-z]:/|madblack' agent-session-hub.el
 
 ** S2.4 E2E: typed input reaches tmux and output (incl. Japanese) appears in the buffer
 #+REQUIRES: ASH_TEST_HOST
