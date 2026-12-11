@@ -104,6 +104,12 @@ returns non-nil to restore it."
 nil disables reconnection."
   :type '(choice (const :tag "Never" nil) number))
 
+(defcustom agent-session-hub-extra-environment '("FORCE_COLOR=3")
+  "Environment entries (\"NAME=VALUE\") added for brokered commands.
+FORCE_COLOR makes Node.js agents such as Claude Code use colours,
+which they otherwise turn off behind the Windows pty broker."
+  :type '(repeat string))
+
 (defcustom agent-session-hub-ambiguous-width 1
   "Column width of East Asian ambiguous characters in hub buffers.
 Agents and tmux count box drawing, `…' and `●' as one column, but a
@@ -357,7 +363,11 @@ COMMAND.  The current buffer must be in `eat-mode'."
     ;; Force UTF-8 on the broker pipe; the locale default (for example
     ;; cp932) would corrupt the byte stream.
     (let ((coding-system-for-read 'utf-8-unix)
-          (coding-system-for-write 'utf-8-unix))
+          (coding-system-for-write 'utf-8-unix)
+          ;; Agents behind ConPTY detect no colour support and draw
+          ;; everything plain, hiding dim placeholders.
+          (process-environment
+           (append agent-session-hub-extra-environment process-environment)))
       (cl-letf (((symbol-function 'eat--build-command)
                  (lambda (cmd switches width height)
                    (setq size (cons width height))
@@ -401,12 +411,24 @@ past the window edge and wrap it, shifting every line below."
   (setq-local word-wrap nil)
   (setq-local truncate-lines t))
 
+(defvar-local agent-session-hub--faint-cookie nil
+  "Face remapping cookie of `agent-session-hub--set-faint-face'.")
+
+(defun agent-session-hub--set-faint-face ()
+  "Draw faint (SGR 2) text in the current buffer like the `shadow' face.
+eat's `eat-term-faint' has no colour of its own, so agents' dim
+placeholders and suggestions looked like typed input."
+  (unless agent-session-hub--faint-cookie
+    (setq agent-session-hub--faint-cookie
+          (face-remap-add-relative 'eat-term-faint 'shadow))))
+
 (defun agent-session-hub--spawn (buffer name command &optional cwd)
   "Run COMMAND (PROGRAM . ARGS) in the eat BUFFER as process NAME.
 A non-nil CWD is the working directory of COMMAND."
   (with-current-buffer buffer
     (agent-session-hub--set-char-widths)
-    (agent-session-hub--set-line-display))
+    (agent-session-hub--set-line-display)
+    (agent-session-hub--set-faint-face))
   (if (eq system-type 'windows-nt)
       (agent-session-hub--spawn-broker buffer name command cwd)
     (let ((default-directory (if cwd (file-name-as-directory cwd)
