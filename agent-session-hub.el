@@ -480,13 +480,29 @@ STR must contain at least one character wider than one column."
               (inhibit-modification-hooks t)
               (inhibit-quit t)
               (buffer-undo-list t)
+              (windows (agent-session-hub--follow-windows))
               (chunks (nreverse agent-session-hub--queue)))
           (setq agent-session-hub--queue nil)
           (save-restriction
             (widen)
             (dolist (chunk chunks)
               (agent-session-hub--process-output eat-terminal chunk))
-            (eat-term-redisplay eat-terminal)))))))
+            (eat-term-redisplay eat-terminal))
+          ;; Move point and window points to the terminal cursor, as
+          ;; eat's own output queue does.  Input methods draw their
+          ;; preedit and candidates at point.
+          (funcall eat--synchronize-scroll-function windows)
+          (run-hooks 'eat-update-hook))))))
+
+(defun agent-session-hub--follow-windows ()
+  "Return the windows, and `buffer', whose point follows the cursor.
+While keys go to the terminal (semi-char or char mode) point always
+follows it, even after it drifted; otherwise eat decides, so a user
+reading scrollback in emacs mode is not pulled back."
+  (if (or (bound-and-true-p eat--semi-char-mode)
+          (bound-and-true-p eat--char-mode))
+      (cons 'buffer (get-buffer-window-list nil nil t))
+    (eat--synchronize-scroll-windows)))
 
 (defun agent-session-hub--filter (process output)
   "Process filter for hub buffers: queue OUTPUT of PROCESS and drain later."

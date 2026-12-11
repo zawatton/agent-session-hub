@@ -101,6 +101,23 @@ whose car collects them)."
       (kill-buffer buf))
     (should-not (agent-session-hub--reconnect-p buf 'exit 255))))
 
+(ert-deftest agent-session-hub-test-drain-moves-point-to-cursor ()
+  "After a drain in semi-char mode, point sits on the terminal cursor,
+even when it had drifted away before."
+  (with-temp-buffer
+    (eat-mode)
+    (setq-local eat--semi-char-mode t)
+    (let ((inhibit-read-only t))
+      (setq eat-terminal (eat-term-make (current-buffer) (point)))
+      (eat-term-resize eat-terminal 20 5)
+      (eat-term-process-output eat-terminal "hello\r\n> ")
+      (eat-term-redisplay eat-terminal))
+    (goto-char (point-min))
+    (setq agent-session-hub--queue (list "\e[1;3Habc"))
+    (agent-session-hub--drain (current-buffer))
+    (should (= (point) (eat-term-display-cursor eat-terminal)))
+    (should (= (point) (+ (point-min) 5)))))
+
 (ert-deftest agent-session-hub-test-broker-cwd-upcases-drive ()
   "A lower-case drive letter in the cwd reaches the broker upper-cased."
   (should (equal (agent-session-hub--broker-command

@@ -132,8 +132,11 @@ must time out in the child."
     (unwind-protect
         (with-current-buffer buf
           (setq-local eat-terminal 'fake)
+          (setq-local eat--synchronize-scroll-function #'ignore)
           (cl-letf (((symbol-function 'agent-session-hub--process-output)
                      (lambda (_t s) (push s fed)))
+                    ((symbol-function 'agent-session-hub--follow-windows)
+                     #'ignore)
                     ((symbol-function 'eat-term-redisplay) #'ignore))
             (agent-session-hub--filter proc "one")
             (agent-session-hub--filter proc "two")
