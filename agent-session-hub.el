@@ -502,8 +502,32 @@ STR must contain at least one character wider than one column."
           ;; Move point and window points to the terminal cursor, as
           ;; eat's own output queue does.  Input methods draw their
           ;; preedit and candidates at point.
-          (funcall eat--synchronize-scroll-function windows)
+          (agent-session-hub--synchronize-scroll windows)
           (run-hooks 'eat-update-hook))))))
+
+(defun agent-session-hub--terminal-visible-p (window)
+  "Return non-nil if WINDOW showed the whole terminal display.
+Uses the window end of the last redisplay: `pos-visible-in-window-p'
+costs about 13 ms on a large window.  A terminal that grew past that
+end is reported as not visible, which only costs a recenter."
+  (and (<= (window-start window) (eat-term-display-beginning eat-terminal))
+       (>= (window-end window) (eat-term-end eat-terminal))))
+
+(defun agent-session-hub--synchronize-scroll (windows)
+  "Move point of WINDOWS (and the buffer, for `buffer') to the cursor.
+Only windows that do not show the whole terminal are recentered with
+`eat--synchronize-scroll-function': recentering forces a full window
+redisplay (about 40 ms on a large frame), which made every keystroke
+lag, while moving point alone redisplays only the changed lines."
+  (let ((cursor (and windows (eat-term-display-cursor eat-terminal)))
+        (recenter nil))
+    (dolist (window windows)
+      (cond ((eq window 'buffer) (goto-char cursor))
+            ((agent-session-hub--terminal-visible-p window)
+             (set-window-point window cursor))
+            (t (push window recenter))))
+    (when recenter
+      (funcall eat--synchronize-scroll-function (nreverse recenter)))))
 
 (defun agent-session-hub--follow-windows ()
   "Return the windows, and `buffer', whose point follows the cursor.
