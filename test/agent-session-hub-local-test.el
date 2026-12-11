@@ -184,4 +184,21 @@
         (agent-session-hub-restore-all))
       (should (= calls 1)))))
 
+;; Extra args recorded on adoption are passed in both modes, before
+;; the profile's own arguments.
+(ert-deftest agent-session-hub-test-local-adopt-extra-args ()
+  (ash-local-test--with-state
+    (let* ((name (agent-session-hub-local-adopt
+                  dir "claude" "abc-123"
+                  '("--dangerously-skip-permissions")))
+           (name2 (agent-session-hub-local-adopt dir "claude" "def-456"))
+           (record (agent-session-hub-local--record-for name)))
+      (should-not (equal name name2))
+      (should (equal (agent-session-hub-local--argv record 'resume)
+                     '("claude" "--dangerously-skip-permissions"
+                       "--resume" "abc-123")))
+      (should (equal (agent-session-hub-local--argv record 'start)
+                     '("claude" "--dangerously-skip-permissions"
+                       "--session-id" "abc-123"))))))
+
 ;;; agent-session-hub-local-test.el ends here

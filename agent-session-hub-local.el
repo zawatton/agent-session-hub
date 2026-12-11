@@ -129,7 +129,8 @@ program is not resolved to a path here."
                                                :resume-args
                                              :start-args))
                         record)))
-    (cons (if (functionp program) (funcall program record) program) args)))
+    (cons (if (functionp program) (funcall program record) program)
+          (append (plist-get record :extra-args) args))))
 
 ;;;; State file
 
@@ -268,6 +269,32 @@ COMMAND is the command line of the generic agent.  Return the buffer."
         (agent-session-hub-local--launch record 'start t)
       (error (agent-session-hub-local--remove-record name)
              (signal (car err) (cdr err))))))
+
+;;;###autoload
+(defun agent-session-hub-local-adopt (dir agent session-id &optional extra-args)
+  "Record an agent that already runs outside the hub, without launching it.
+DIR is its working directory, AGENT a profile name, SESSION-ID the id
+its resume command needs (nil when the profile does not use one), and
+EXTRA-ARGS a list of options to pass on every launch (for example
+\"--dangerously-skip-permissions\").  The next restore resumes it in a
+hub buffer, so stop the outside process first.  Return the buffer name."
+  (let* ((dir (directory-file-name (expand-file-name dir)))
+         (name (format agent-session-hub-local-buffer-name-format
+                       agent (file-name-nondirectory dir)))
+         (taken (mapcar (lambda (r) (plist-get r :buffer))
+                        (agent-session-hub-local--read-records)))
+         (n 1))
+    (agent-session-hub-local--profile agent)
+    (while (or (member name taken) (get-buffer name))
+      (setq n (1+ n)
+            name (format "%s<%d>"
+                         (format agent-session-hub-local-buffer-name-format
+                                 agent (file-name-nondirectory dir))
+                         n)))
+    (agent-session-hub-local--add-record
+     (list :dir dir :agent agent :session-id session-id
+           :extra-args extra-args :buffer name))
+    name))
 
 ;;;###autoload
 (defun agent-session-hub-local-restore ()
