@@ -108,6 +108,13 @@ returns non-nil to restore it."
   :type 'string
   :group 'agent-session-hub)
 
+(defcustom agent-session-hub-names-file
+  (expand-file-name "agent-session-hub-names.eld" user-emacs-directory)
+  "File that keeps the names given to remote sessions.
+See `agent-session-hub-rename'."
+  :type 'file
+  :group 'agent-session-hub)
+
 (defcustom agent-session-hub-reconnect-delay 15
   "Seconds before reattaching a remote session whose ssh dropped.
 nil disables reconnection."
@@ -743,6 +750,7 @@ times at most and only while it shrinks below LAST."
     (define-key map [mouse-1] #'agent-session-hub-mouse-move-cursor)
     (define-key map (kbd "C-c <escape>") #'agent-session-hub-send-escape)
     (define-key map (kbd "C-c ESC") #'agent-session-hub-send-escape)
+    (define-key map (kbd "C-c C-r") #'agent-session-hub-rename)
     map)
   "Keymap of `agent-session-hub-buffer-mode'.")
 
@@ -867,10 +875,45 @@ again and retries the same way."
 (defvar-local agent-session-hub-buffer-session nil
   "The `agent-session-hub-session' shown in this buffer, if any.")
 
+(defvar-local agent-session-hub-buffer-label nil
+  "The name given to this buffer's session with `agent-session-hub-rename'.")
+(put 'agent-session-hub-buffer-label 'permanent-local t)
+
+(defun agent-session-hub--read-names ()
+  "Return the alist of (\"HOST:SESSION\" . NAME) of renamed remote sessions."
+  (let ((file agent-session-hub-names-file))
+    (when (file-readable-p file)
+      (with-temp-buffer
+        (let ((coding-system-for-read 'utf-8-unix))
+          (insert-file-contents file))
+        (condition-case nil
+            (let ((data (read (current-buffer))))
+              (and (listp data) data))
+          (error nil))))))
+
+(defun agent-session-hub--write-names (names)
+  "Write the alist NAMES to `agent-session-hub-names-file' atomically."
+  (let* ((file agent-session-hub-names-file)
+         (tmp (concat file ".tmp"))
+         (coding-system-for-write 'utf-8-unix))
+    (make-directory (file-name-directory file) t)
+    (with-temp-file tmp
+      (let ((print-length nil) (print-level nil))
+        (insert ";; agent-session-hub session names.\n")
+        (prin1 names (current-buffer))
+        (insert "\n")))
+    (rename-file tmp file t)))
+
+(defun agent-session-hub--session-label (host session)
+  "Return the name given to SESSION on the host named HOST, or nil."
+  (cdr (assoc (format "%s:%s" host session) (agent-session-hub--read-names))))
+
 (defun agent-session-hub--buffer-name (host-plist session)
-  "Return the buffer name for SESSION on HOST-PLIST."
-  (format agent-session-hub-buffer-name-format
-          (plist-get host-plist :name) session))
+  "Return the buffer name for SESSION on HOST-PLIST.
+A name given with `agent-session-hub-rename' wins over the default."
+  (or (agent-session-hub--session-label (plist-get host-plist :name) session)
+      (format agent-session-hub-buffer-name-format
+              (plist-get host-plist :name) session)))
 
 (defun agent-session-hub--buffer-live-p (buffer)
   "Return non-nil when BUFFER runs a live process."
@@ -897,8 +940,52 @@ before the process starts, so eat sizes the terminal to the window."
                 (agent-session-hub-session-create
                  :host (plist-get host-plist :name)
                  :destination (plist-get host-plist :destination)
-                 :name session)))
+                 :name session))
+          (setq agent-session-hub-buffer-label
+                (agent-session-hub--session-label
+                 (plist-get host-plist :name) session)))
         buffer))))
+
+(defvar agent-session-hub-rename-functions
+  (list #'agent-session-hub--rename-remote)
+  "Functions that store a hub buffer's new name.
+Each is called in the buffer with LABEL, the new name or nil to go
+back to the default, and returns the buffer name to use when the
+buffer is one it handles, else nil.")
+
+(defun agent-session-hub--rename-remote (label)
+  "Store LABEL for this buffer's remote session; return the buffer name.
+Return nil when the buffer shows no remote session."
+  (when-let* ((session agent-session-hub-buffer-session))
+    (let* ((host (agent-session-hub-session-host session))
+           (name (agent-session-hub-session-name session))
+           (key (format "%s:%s" host name))
+           (names (cl-remove key (agent-session-hub--read-names)
+                             :key #'car :test #'equal)))
+      (agent-session-hub--write-names
+       (if label (append names (list (cons key label))) names))
+      (agent-session-hub--buffer-name (list :name host) name))))
+
+(defun agent-session-hub-rename (label)
+  "Name the session shown in this buffer LABEL and rename the buffer.
+The name is kept, so the buffer gets it again after a restore.  An
+empty LABEL goes back to the default name."
+  (interactive
+   (list (read-string "Session name (empty for the default): "
+                      agent-session-hub-buffer-label)))
+  (let* ((label (and label (string-trim label)))
+         (label (and label (not (string-empty-p label)) label))
+         (taken (and label (get-buffer label))))
+    (when (and taken (not (eq taken (current-buffer))))
+      (user-error "A buffer named %s already exists" label))
+    (let ((new (run-hook-with-args-until-success
+                'agent-session-hub-rename-functions label)))
+      (unless new
+        (user-error "Not an agent-session-hub session buffer"))
+      (setq agent-session-hub-buffer-label label)
+      (unless (equal new (buffer-name))
+        (rename-buffer new))
+      new)))
 
 ;;;; Commands
 

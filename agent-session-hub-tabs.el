@@ -81,7 +81,8 @@ not a name."
   "Return the tab name of hub BUFFER."
   (with-current-buffer buffer
     (let ((name
-           (or (and (bound-and-true-p agent-session-hub-buffer-session)
+           (or (bound-and-true-p agent-session-hub-buffer-label)
+               (and (bound-and-true-p agent-session-hub-buffer-session)
                     (agent-session-hub-session-name
                      agent-session-hub-buffer-session))
                (and (bound-and-true-p eat-terminal)

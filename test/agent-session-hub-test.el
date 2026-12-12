@@ -338,8 +338,38 @@ even when it had drifted away before."
                (kill-buffer b))))))))
 
 (ert-deftest agent-session-hub-test-buffer-name ()
-  (should (equal (agent-session-hub--buffer-name ash-test--host "s1")
-                 "*ash:h1:s1*")))
+  (let ((agent-session-hub-names-file (make-temp-name "/nonexistent/ash-")))
+    (should (equal (agent-session-hub--buffer-name ash-test--host "s1")
+                   "*ash:h1:s1*"))))
+
+(ert-deftest agent-session-hub-test-rename-remote ()
+  (let* ((dir (make-temp-file "ash-names-" t))
+         (agent-session-hub-names-file (expand-file-name "n.eld" dir)))
+    (unwind-protect
+        (ash-test--with-stubbed-start
+          (let ((buf (agent-session-hub--open ash-test--host "s1")))
+            (with-current-buffer buf
+              (should (equal (agent-session-hub-rename "my work")
+                             "my work"))
+              (should (equal agent-session-hub-buffer-label "my work")))
+            (should (equal (buffer-name buf) "my work"))
+            ;; A restore finds the session under its given name.
+            (should (equal (agent-session-hub--buffer-name ash-test--host "s1")
+                           "my work"))
+            (should (eq (agent-session-hub--open ash-test--host "s1") buf))
+            ;; A taken name is refused; an empty one goes back.
+            (with-temp-buffer
+              (rename-buffer "*ash-test:taken*" t)
+              (let ((other (current-buffer)))
+                (with-current-buffer buf
+                  (should-error (agent-session-hub-rename
+                                 (buffer-name other))
+                                :type 'user-error))))
+            (with-current-buffer buf (agent-session-hub-rename ""))
+            (should (equal (buffer-name buf) "*ash-test:h1:s1*"))
+            (should-not (agent-session-hub--read-names))
+            (let ((kill-buffer-query-functions nil)) (kill-buffer buf))))
+      (delete-directory dir t))))
 
 (ert-deftest agent-session-hub-test-buffer-reuse-live ()
   (ash-test--with-stubbed-start

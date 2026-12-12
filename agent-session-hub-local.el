@@ -180,6 +180,42 @@ program is not resolved to a path here."
      (cl-remove buffer-name (agent-session-hub-local--read-records)
                 :key (lambda (r) (plist-get r :buffer)) :test #'equal))))
 
+;;;; Names
+
+(defvar agent-session-hub-local-buffer-record)
+
+(defun agent-session-hub-local--free-name (base)
+  "Return BASE, or BASE<N>, that no buffer and no record uses yet.
+A renamed agent keeps its old name as its record key, so live buffer
+names alone do not tell which names are free."
+  (let ((taken (mapcan (lambda (r) (list (plist-get r :buffer)
+                                         (plist-get r :label)))
+                       (agent-session-hub-local--read-records)))
+        (name base)
+        (n 1))
+    (while (or (member name taken) (get-buffer name))
+      (setq n (1+ n)
+            name (format "%s<%d>" base n)))
+    name))
+
+(defun agent-session-hub-local--buffer-name (record)
+  "Return the buffer name of RECORD: its given name, else its key.
+The :buffer entry stays the record's key after a rename."
+  (or (plist-get record :label) (plist-get record :buffer)))
+
+(defun agent-session-hub-local--rename (label)
+  "Store LABEL in this buffer's record; return the buffer name.
+Return nil when the buffer runs no recorded local agent."
+  (when-let* ((record agent-session-hub-local-buffer-record))
+    (let ((new (plist-put (copy-sequence record) :label label)))
+      (when (agent-session-hub-local--record-for (plist-get record :buffer))
+        (agent-session-hub-local--add-record new))
+      (setq agent-session-hub-local-buffer-record new)
+      (agent-session-hub-local--buffer-name new))))
+
+(add-hook 'agent-session-hub-rename-functions
+          #'agent-session-hub-local--rename)
+
 ;;;; Launching
 
 (defvar agent-session-hub-local--preserve-records nil
@@ -217,7 +253,7 @@ MESSAGE is passed on to the hub sentinel."
 MODE is `start' or `resume'.  A buffer of that name is replaced.  When
 DISPLAY is non-nil the buffer is shown first so eat sizes its terminal
 to the window."
-  (let* ((name (plist-get record :buffer))
+  (let* ((name (agent-session-hub-local--buffer-name record))
          (dir (plist-get record :dir))
          (command (agent-session-hub-local--argv record mode))
          (full (append (agent-session-hub-local--resolve-program
@@ -234,6 +270,7 @@ to the window."
       (with-current-buffer buffer
         (unless (derived-mode-p 'eat-mode) (eat-mode))
         (setq agent-session-hub-local-buffer-record record)
+        (setq agent-session-hub-buffer-label (plist-get record :label))
         (add-hook 'kill-buffer-hook
                   #'agent-session-hub-local--kill-buffer-function nil t)
         (setq default-directory (file-name-as-directory dir)))
@@ -258,7 +295,7 @@ COMMAND is the command line of the generic agent.  Return the buffer."
   (let* ((profile (agent-session-hub-local--profile agent))
          (dir (directory-file-name (expand-file-name dir)))
          (new-id (plist-get profile :new-session-id))
-         (name (generate-new-buffer-name
+         (name (agent-session-hub-local--free-name
                 (format agent-session-hub-local-buffer-name-format
                         agent (file-name-nondirectory dir))))
          (record (list :dir dir :agent agent
@@ -279,18 +316,10 @@ EXTRA-ARGS a list of options to pass on every launch (for example
 \"--dangerously-skip-permissions\").  The next restore resumes it in a
 hub buffer, so stop the outside process first.  Return the buffer name."
   (let* ((dir (directory-file-name (expand-file-name dir)))
-         (name (format agent-session-hub-local-buffer-name-format
-                       agent (file-name-nondirectory dir)))
-         (taken (mapcar (lambda (r) (plist-get r :buffer))
-                        (agent-session-hub-local--read-records)))
-         (n 1))
+         (name (agent-session-hub-local--free-name
+                (format agent-session-hub-local-buffer-name-format
+                        agent (file-name-nondirectory dir)))))
     (agent-session-hub-local--profile agent)
-    (while (or (member name taken) (get-buffer name))
-      (setq n (1+ n)
-            name (format "%s<%d>"
-                         (format agent-session-hub-local-buffer-name-format
-                                 agent (file-name-nondirectory dir))
-                         n)))
     (agent-session-hub-local--add-record
      (list :dir dir :agent agent :session-id session-id
            :extra-args extra-args :buffer name))
@@ -304,7 +333,7 @@ Each is resumed in its directory.  Return the number relaunched."
   (let ((count 0))
     (dolist (record (agent-session-hub-local--read-records))
       (unless (agent-session-hub--buffer-live-p
-               (get-buffer (plist-get record :buffer)))
+               (get-buffer (agent-session-hub-local--buffer-name record)))
         (condition-case err
             (progn (agent-session-hub-local--launch record 'resume)
                    (cl-incf count))

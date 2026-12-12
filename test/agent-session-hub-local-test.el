@@ -111,6 +111,31 @@
         (let ((kill-buffer-query-functions nil)) (kill-buffer buf))
         (should-not (agent-session-hub-local--read-records))))))
 
+(ert-deftest agent-session-hub-test-local-rename ()
+  (ash-local-test--with-state
+    (cl-letf (((symbol-function 'pop-to-buffer) #'ignore))
+      (let* ((dir (expand-file-name "proj" temporary-file-directory))
+             (buf (agent-session-hub-local-start dir "claude"))
+             (key (buffer-name buf)))
+        (with-current-buffer buf
+          (agent-session-hub-rename "*ash-local:test-named*"))
+        (should (equal (buffer-name buf) "*ash-local:test-named*"))
+        (let ((rec (car (agent-session-hub-local--read-records))))
+          (should (equal (plist-get rec :buffer) key))
+          (should (equal (plist-get rec :label) "*ash-local:test-named*")))
+        ;; A new agent in the same directory does not take the old key.
+        (should-not (equal (agent-session-hub-local--free-name key) key))
+        ;; Restore relaunches under the given name.
+        (let ((agent-session-hub-local--preserve-records t)
+              (kill-buffer-query-functions nil))
+          (kill-buffer buf))
+        (setq spawned nil)
+        (should (= 1 (agent-session-hub-local-restore)))
+        (should (equal (car (car spawned)) "*ash-local:test-named*"))
+        (with-current-buffer "*ash-local:test-named*"
+          (should (equal agent-session-hub-buffer-label
+                         "*ash-local:test-named*")))))))
+
 (ert-deftest agent-session-hub-test-local-restore-skips-live-buffers ()
   (ash-local-test--with-state
     (let ((live (ash-local-test--record 1))
