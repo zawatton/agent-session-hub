@@ -219,6 +219,12 @@ even when it had drifted away before."
     (insert "out\n\u2500\u2500\u2500\u2500\n> in")
     (should-not (agent-session-hub--prompt-offset 2 (point-max)))))
 
+(ert-deftest agent-session-hub-test-paste-keys ()
+  "C-y in hub buffers pastes into the agent's input."
+  (with-temp-buffer
+    (agent-session-hub-buffer-mode 1)
+    (should (eq (key-binding (kbd "C-y")) #'eat-yank))))
+
 (ert-deftest agent-session-hub-test-broker-cwd-upcases-drive ()
   "A lower-case drive letter in the cwd reaches the broker upper-cased."
   (should (equal (agent-session-hub--broker-command

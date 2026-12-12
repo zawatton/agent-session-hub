@@ -746,11 +746,29 @@ times at most and only while it shrinks below LAST."
     map)
   "Keymap of `agent-session-hub-buffer-mode'.")
 
+(declare-function eat-yank "eat" (&optional arg))
+(declare-function evil-define-key* "evil-core" (state keymap key def &rest bindings))
+
+(defun agent-session-hub--bind-paste ()
+  "Make the paste keys of hub buffers paste into the agent's input.
+Evil's `p' would insert into the buffer text, which the terminal
+redraws over, and C-y in insert state sent a raw C-y to the agent."
+  (define-key agent-session-hub-buffer-mode-map (kbd "C-y") #'eat-yank)
+  (when (fboundp 'evil-define-key*)
+    (evil-define-key* '(normal visual) agent-session-hub-buffer-mode-map
+      "p" #'eat-yank "P" #'eat-yank)
+    (evil-define-key* 'insert agent-session-hub-buffer-mode-map
+      (kbd "C-y") #'eat-yank)))
+
+(with-eval-after-load 'evil (agent-session-hub--bind-paste))
+(agent-session-hub--bind-paste)
+
 (define-minor-mode agent-session-hub-buffer-mode
   "Keys of hub session buffers.
 \\{agent-session-hub-buffer-mode-map}"
   :lighter nil
-  :keymap agent-session-hub-buffer-mode-map)
+  :keymap agent-session-hub-buffer-mode-map
+  (when (fboundp 'evil-normalize-keymaps) (evil-normalize-keymaps)))
 
 (declare-function evil-state-property "evil-common")
 
