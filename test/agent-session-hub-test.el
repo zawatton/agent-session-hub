@@ -163,6 +163,23 @@ even when it had drifted away before."
   (should (eq (agent-session-hub--evil-cursor-type nil) t))
   (should (eq (agent-session-hub--evil-cursor-type '("red")) t)))
 
+(ert-deftest agent-session-hub-test-send-escape-key ()
+  "C-c ESC in a hub buffer sends ESC to its process."
+  (let* ((buf (generate-new-buffer " *ash-esc*"))
+         (proc (make-pipe-process :name "ash-esc" :buffer buf :noquery t))
+         sent)
+    (unwind-protect
+        (with-current-buffer buf
+          (agent-session-hub-buffer-mode 1)
+          (should (eq (key-binding (kbd "C-c <escape>"))
+                      #'agent-session-hub-send-escape))
+          (cl-letf (((symbol-function 'agent-session-hub--send-string)
+                     (lambda (_p s) (setq sent s))))
+            (agent-session-hub-send-escape))
+          (should (equal sent "\e")))
+      (delete-process proc)
+      (kill-buffer buf))))
+
 (ert-deftest agent-session-hub-test-broker-cwd-upcases-drive ()
   "A lower-case drive letter in the cwd reaches the broker upper-cased."
   (should (equal (agent-session-hub--broker-command

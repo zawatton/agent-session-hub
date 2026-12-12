@@ -450,6 +450,7 @@ A non-nil CWD is the working directory of COMMAND."
     (agent-session-hub--set-line-display)
     (agent-session-hub--set-faint-face)
     (setq agent-session-hub--hub-buffer t)
+    (agent-session-hub-buffer-mode 1)
     (agent-session-hub--init-evil-state))
   (if (eq system-type 'windows-nt)
       (agent-session-hub--spawn-broker buffer name command cwd)
@@ -600,6 +601,29 @@ output, so it must not be pulled back to the cursor."
 
 (defvar-local agent-session-hub--hub-buffer nil
   "Non-nil in buffers whose terminal the hub set up.")
+
+(defun agent-session-hub-send-escape ()
+  "Send ESC to the agent of the current hub buffer.
+With evil, ESC itself leaves insert state, so agents never see it;
+agents use ESC to interrupt or to go back in the conversation."
+  (interactive)
+  (let ((process (get-buffer-process (current-buffer))))
+    (unless (process-live-p process)
+      (user-error "No running session in this buffer"))
+    (agent-session-hub--send-string process "\e")))
+
+(defvar agent-session-hub-buffer-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c <escape>") #'agent-session-hub-send-escape)
+    (define-key map (kbd "C-c ESC") #'agent-session-hub-send-escape)
+    map)
+  "Keymap of `agent-session-hub-buffer-mode'.")
+
+(define-minor-mode agent-session-hub-buffer-mode
+  "Keys of hub session buffers.
+\\{agent-session-hub-buffer-mode-map}"
+  :lighter nil
+  :keymap agent-session-hub-buffer-mode-map)
 
 (declare-function evil-state-property "evil-common")
 
