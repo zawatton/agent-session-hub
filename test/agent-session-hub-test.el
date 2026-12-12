@@ -125,7 +125,9 @@ even when it had drifted away before."
     (agent-session-hub--set-line-display)
     (should-not visual-line-mode)
     (should-not word-wrap)
-    (should truncate-lines)))
+    (should truncate-lines)
+    (should (local-variable-p 'auto-hscroll-mode))
+    (should-not auto-hscroll-mode)))
 
 (ert-deftest agent-session-hub-test-list-deadline-kills-stalled ()
   "A listing still running at its deadline is killed and reported."

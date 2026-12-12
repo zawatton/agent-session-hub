@@ -433,11 +433,15 @@ See `agent-session-hub-ambiguous-width'."
   "Show the current buffer's lines unwrapped.
 Terminal lines already fit the window.  Text displayed at point, such
 as an input method's inline preedit, would otherwise push a full line
-past the window edge and wrap it, shifting every line below."
+past the window edge and wrap it, shifting every line below.
+Automatic horizontal scrolling is off too: with truncated lines the
+last column holds the continuation glyph, so a terminal cursor in that
+column made Emacs scroll the window sideways and hide the line starts."
   (when (bound-and-true-p visual-line-mode)
     (visual-line-mode -1))
   (setq-local word-wrap nil)
-  (setq-local truncate-lines t))
+  (setq-local truncate-lines t)
+  (setq-local auto-hscroll-mode nil))
 
 (defvar-local agent-session-hub--faint-cookie nil
   "Face remapping cookie of `agent-session-hub--set-faint-face'.")
