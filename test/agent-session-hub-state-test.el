@@ -241,6 +241,26 @@
       (agent-session-hub-state-default-notify session 'waiting 'working)
       (should (<= (length messages) 1)))))
 
+(defvar ash-state-test--shown nil)
+
+(ert-deftest agent-session-hub-test-os-notify-keeps-one-icon ()
+  "Each OS notification replaces the previous one instead of adding a tray icon."
+  (setq ash-state-test--shown nil)
+  (let* ((agent-session-hub-state-os-notification t)
+         (agent-session-hub-state--os-notification-id nil)
+         (next 0)
+        (agent-session-hub-state--os-notify-functions
+         (cons (lambda (&rest _)
+                 (setq next (1+ next))
+                 (push next ash-state-test--shown) next)
+               (lambda (id)
+                 (setq ash-state-test--shown
+                       (delq id ash-state-test--shown))))))
+    (dotimes (_ 5) (agent-session-hub-state--os-notify "t" "b"))
+    (should (equal ash-state-test--shown '(5)))
+    (agent-session-hub-state--os-notify-close)
+    (should (null ash-state-test--shown))))
+
 ;;;; S4.2 overview
 
 (ert-deftest agent-session-hub-test-overview-lists-and-opens ()

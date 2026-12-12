@@ -319,6 +319,7 @@ Runs `agent-session-hub-state-change-functions' on transitions."
 (defun agent-session-hub-state--update-mode-line ()
   "Refresh `agent-session-hub-state-mode-line-string'."
   (let ((n (agent-session-hub-state-waiting-count)))
+    (when (zerop n) (agent-session-hub-state--os-notify-close))
     (setq agent-session-hub-state-mode-line-string
           (if (> n 0) (format " [ASH waiting:%d]" n) ""))
     (force-mode-line-update t)))
@@ -335,11 +336,33 @@ Runs `agent-session-hub-state-change-functions' on transitions."
           (append (or global-mode-string '(""))
                   '(agent-session-hub-state-mode-line-string)))))
 
+(defvar agent-session-hub-state--os-notification-id nil
+  "Id of the OS notification currently shown, or nil.")
+
+(defvar agent-session-hub-state--os-notify-functions
+  '(w32-notification-notify . w32-notification-close)
+  "Cons of the functions that show and remove an OS notification.")
+
+(defun agent-session-hub-state--os-notify-close ()
+  "Remove the OS notification currently shown, if any.
+Each `w32-notification-notify' call adds its own tray icon, which stays
+until closed, so leaving them open fills the notification area."
+  (when (and agent-session-hub-state--os-notification-id
+             (functionp (cdr agent-session-hub-state--os-notify-functions)))
+    (ignore-errors
+      (funcall (cdr agent-session-hub-state--os-notify-functions)
+               agent-session-hub-state--os-notification-id)))
+  (setq agent-session-hub-state--os-notification-id nil))
+
 (defun agent-session-hub-state--os-notify (title body)
-  "Show an OS notification with TITLE and BODY when one is available."
+  "Show an OS notification with TITLE and BODY when one is available.
+It replaces the previous one, so at most one tray icon exists."
   (when (and agent-session-hub-state-os-notification
-             (fboundp 'w32-notification-notify))
-    (funcall 'w32-notification-notify :title title :body body)))
+             (functionp (car agent-session-hub-state--os-notify-functions)))
+    (agent-session-hub-state--os-notify-close)
+    (setq agent-session-hub-state--os-notification-id
+          (funcall (car agent-session-hub-state--os-notify-functions)
+                   :title title :body body))))
 
 (defun agent-session-hub-state-default-notify (session _old new)
   "Notify the user when SESSION enters the `waiting' state NEW."
