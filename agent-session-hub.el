@@ -515,28 +515,6 @@ A non-nil CWD is the working directory of COMMAND."
 (defconst agent-session-hub--filter-interval 0.02
   "Seconds between processing of queued broker output.")
 
-(defconst agent-session-hub--hidden-filter-interval 0.5
-  "Seconds between processing of the output of a buffer no window shows.
-Output then piles up for longer, and the repaints that a later one
-overwrites are skipped (see `agent-session-hub--skip-stale-frames').")
-
-(defun agent-session-hub--drain-interval (buffer)
-  "Return the seconds to wait before draining BUFFER's output."
-  (if (get-buffer-window buffer t)
-      agent-session-hub--filter-interval
-    agent-session-hub--hidden-filter-interval))
-
-(defconst agent-session-hub--drain-budget 0.05
-  "Seconds one drain may spend feeding output to the terminal.
-The rest waits for the next drain, so a burst of output (a full
-redraw of a long conversation) cannot freeze Emacs for minutes.")
-
-(defvar agent-session-hub--clock #'float-time
-  "Function returning the current time in seconds; tests replace it.")
-
-(defconst agent-session-hub--drain-piece 4096
-  "Characters of output fed to the terminal in one step.")
-
 (defvar-local agent-session-hub--queue nil
   "Output chunks of this buffer's process, newest first.")
 
@@ -576,41 +554,6 @@ STR must contain at least one character wider than one column."
       (agent-session-hub--feed-wide terminal output)
     (eat-term-process-output terminal output)))
 
-(defconst agent-session-hub--frame-start "\e[?25l\e[H"
-  "How ConPTY starts a repaint: hide the cursor and go home.")
-
-(defun agent-session-hub--skip-stale-frames (text rows)
-  "Return TEXT without the screen repaints that a later one overwrites.
-ConPTY repaints the whole screen several times a second while an agent
-animates a tall screen (Claude Code's spinner over a long diff).  A
-repaint starts with `agent-session-hub--frame-start' and is taken as
-whole when it holds at least ROWS - 1 line feeds before the next one.
-Everything before the last whole repaint is dropped, except the window
-title and the private modes it set (other than cursor visibility),
-which are kept in order."
-  (let ((starts nil) (from 0))
-    (while (setq from (string-search agent-session-hub--frame-start text from))
-      (push from starts)
-      (setq from (1+ from)))
-    (let ((end (length text)) (cut nil))
-      ;; STARTS runs from the last repaint back to the first.
-      (while (and starts (not cut))
-        (let ((start (pop starts)))
-          (if (>= (cl-count ?\n text :start start :end end) (1- rows))
-              (setq cut start)
-            (setq end start))))
-      (if (not (and cut (> cut 0)))
-          text
-        (let ((kept nil) (pos 0) (head (substring text 0 cut)))
-          (while (string-match
-                  "\e\\(?:\\[\\?[0-9;]*[hl]\\|\\][^\a\e]*\\(?:\a\\|\e\\\\\\)\\)"
-                  head pos)
-            ;; Cursor visibility is set again by the kept repaint.
-            (unless (string-prefix-p "\e[?25" (match-string 0 head))
-              (push (match-string 0 head) kept))
-            (setq pos (match-end 0)))
-          (concat (apply #'concat (nreverse kept)) (substring text cut)))))))
-
 (defun agent-session-hub--drain (buffer)
   "Process the queued output of BUFFER and redisplay its terminal."
   (when (buffer-live-p buffer)
@@ -624,31 +567,13 @@ which are kept in order."
               (inhibit-quit t)
               (buffer-undo-list t)
               (windows (agent-session-hub--follow-windows))
-              (chunks (let ((rows (cdr (eat-term-size eat-terminal)))
-                            (chunks (nreverse agent-session-hub--queue)))
-                        (if (cdr chunks)
-                            (list (agent-session-hub--skip-stale-frames
-                                   (apply #'concat chunks) rows))
-                          chunks)))
-              (deadline (+ (funcall agent-session-hub--clock) agent-session-hub--drain-budget)))
+              (chunks (nreverse agent-session-hub--queue)))
           (setq agent-session-hub--queue nil)
           (save-restriction
             (widen)
-            (while (and chunks (< (funcall agent-session-hub--clock) deadline))
-              (let ((chunk (pop chunks))
-                    (size agent-session-hub--drain-piece))
-                (when (> (length chunk) size)
-                  (push (substring chunk size) chunks)
-                  (setq chunk (substring chunk 0 size)))
-                (agent-session-hub--process-output eat-terminal chunk)))
+            (dolist (chunk chunks)
+              (agent-session-hub--process-output eat-terminal chunk))
             (eat-term-redisplay eat-terminal))
-          ;; Leave the rest for a later drain, so input and redisplay
-          ;; run in between.
-          (when chunks
-            (setq agent-session-hub--queue (nreverse chunks)
-                  agent-session-hub--timer
-                  (run-with-timer (agent-session-hub--drain-interval buffer)
-                                  nil #'agent-session-hub--drain buffer)))
           ;; Move point and window points to the terminal cursor, as
           ;; eat's own output queue does.  Input methods draw their
           ;; preedit and candidates at point.
@@ -897,8 +822,8 @@ buffers are meant to start in insert state."
         (push output agent-session-hub--queue)
         (unless agent-session-hub--timer
           (setq agent-session-hub--timer
-                (run-with-timer (agent-session-hub--drain-interval buffer)
-                                nil #'agent-session-hub--drain buffer)))))))
+                (run-with-timer agent-session-hub--filter-interval nil
+                                #'agent-session-hub--drain buffer)))))))
 
 (defun agent-session-hub--reconnect-p (buffer status code)
   "Return non-nil if a process of BUFFER that ended with STATUS and CODE
