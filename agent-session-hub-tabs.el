@@ -80,12 +80,14 @@ not a name."
 
 (defun agent-session-hub-tabs--label-name ()
   "Return the tab name made from the current buffer's given name, or nil.
-Surrounding stars go, and so does a leading \"HOST:\" of a remote
-session, which its tab group already shows."
+Surrounding stars go, and so does a leading \"GROUP:\" (the host, or
+the local group), which the tab's group already shows."
   (when-let* ((label (bound-and-true-p agent-session-hub-buffer-label)))
     (let ((name (string-trim label "\\*" "\\*"))
           (session (bound-and-true-p agent-session-hub-buffer-session)))
-      (if-let* ((host (and session (agent-session-hub-session-host session)))
+      (if-let* ((host (if session
+                          (agent-session-hub-session-host session)
+                        agent-session-hub-tabs-local-group))
                 (prefix (concat host ":"))
                 ((string-prefix-p prefix name)))
           (string-trim-left (substring name (length prefix)))
