@@ -31,4 +31,15 @@
           (should-not (agent-session-hub-tabs--group other)))
       (mapc #'kill-buffer (list remote local other)))))
 
+(ert-deftest agent-session-hub-test-tabs-show-groups ()
+  (let ((tab-bar-format '(tab-bar-format-history tab-bar-format-tabs
+                          tab-bar-separator)))
+    (agent-session-hub-tabs--show-groups t)
+    (should (equal tab-bar-format '(tab-bar-format-history
+                                    tab-bar-format-tabs-groups
+                                    tab-bar-separator)))
+    (agent-session-hub-tabs--show-groups nil)
+    (should (memq 'tab-bar-format-tabs tab-bar-format))
+    (should-not (memq 'tab-bar-format-tabs-groups tab-bar-format))))
+
 ;;; agent-session-hub-tabs-test.el ends here

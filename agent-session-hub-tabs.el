@@ -17,6 +17,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'seq)
 (require 'subr-x)
 (require 'tab-bar)
@@ -77,11 +78,24 @@ not a name."
       (unless (or (string-empty-p s) (file-name-absolute-p s))
         s))))
 
+(defun agent-session-hub-tabs--label-name ()
+  "Return the tab name made from the current buffer's given name, or nil.
+Surrounding stars go, and so does a leading \"HOST:\" of a remote
+session, which its tab group already shows."
+  (when-let* ((label (bound-and-true-p agent-session-hub-buffer-label)))
+    (let ((name (string-trim label "\\*" "\\*"))
+          (session (bound-and-true-p agent-session-hub-buffer-session)))
+      (if-let* ((host (and session (agent-session-hub-session-host session)))
+                (prefix (concat host ":"))
+                ((string-prefix-p prefix name)))
+          (string-trim-left (substring name (length prefix)))
+        name))))
+
 (defun agent-session-hub-tabs--name (buffer)
   "Return the tab name of hub BUFFER."
   (with-current-buffer buffer
     (let ((name
-           (or (bound-and-true-p agent-session-hub-buffer-label)
+           (or (agent-session-hub-tabs--label-name)
                (and (bound-and-true-p agent-session-hub-buffer-session)
                     (agent-session-hub-session-name
                      agent-session-hub-buffer-session))
@@ -180,6 +194,16 @@ FRAME defaults to `agent-session-hub-tabs--frame'."
                     (error-message-string err)))))
 
 ;;;###autoload
+(defun agent-session-hub-tabs--show-groups (on)
+  "Show tab groups in the tab bar when ON is non-nil, else stop.
+Tab groups are only drawn when `tab-bar-format' uses
+`tab-bar-format-tabs-groups' in place of `tab-bar-format-tabs'."
+  (let ((from (if on 'tab-bar-format-tabs 'tab-bar-format-tabs-groups))
+        (to (if on 'tab-bar-format-tabs-groups 'tab-bar-format-tabs)))
+    (when (memq from tab-bar-format)
+      (setq tab-bar-format (cl-substitute to from tab-bar-format))
+      (force-mode-line-update t))))
+
 (define-minor-mode agent-session-hub-tabs-mode
   "Keep a tab-bar tab per hub buffer, grouped by host."
   :global t
@@ -188,6 +212,7 @@ FRAME defaults to `agent-session-hub-tabs--frame'."
     (cancel-timer agent-session-hub-tabs--timer)
     (setq agent-session-hub-tabs--timer nil))
   (remove-hook 'server-after-make-frame-hook #'agent-session-hub-tabs--refresh)
+  (agent-session-hub-tabs--show-groups agent-session-hub-tabs-mode)
   (when agent-session-hub-tabs-mode
     (add-hook 'server-after-make-frame-hook #'agent-session-hub-tabs--refresh)
     (agent-session-hub-tabs--refresh)
