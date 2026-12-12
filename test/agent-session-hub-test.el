@@ -500,4 +500,50 @@ Opened sessions are collected in the variable `opened'."
       (should (equal opened '(("up" . "a")))))))
 
 (provide 'agent-session-hub-test)
+;;;; IME input
+
+(defmacro ash-test--with-ime-terminal (&rest body)
+  "Run BODY in a hub-like buffer that records what goes to the terminal."
+  (declare (indent 0))
+  `(let ((sent nil) (orig-calls nil) (this-command 'eat-self-input))
+     (with-temp-buffer
+       (setq-local agent-session-hub--hub-buffer t)
+       (setq-local eat-terminal 'fake)
+       (cl-letf (((symbol-function 'eat-term-send-string)
+                  (lambda (_term s) (push s sent)))
+                 ((symbol-function 'eat-term-input-event)
+                  (lambda (_term n ev) (push (list n ev) sent))))
+         ,@body))))
+
+(ert-deftest agent-session-hub-test-ime-run-one-write ()
+  (ash-test--with-ime-terminal
+    (let ((unread-command-events (list ?\u3044 ?\u3046 ?a)))
+      (agent-session-hub--self-input
+       (lambda (n e) (push (list n e) orig-calls)) 1 ?\u3042)
+      (should (equal orig-calls (list (list 1 ?\u3042))))
+      (should (equal sent (list "\u3044\u3046")))
+      ;; The ASCII key that followed is left for its own command.
+      (should (equal unread-command-events (list ?a)))
+      (should (equal (car agent-session-hub--last-input)
+                     "\u3042\u3044\u3046")))))
+
+(ert-deftest agent-session-hub-test-ime-pair ()
+  (ash-test--with-ime-terminal
+    ;; Opener typed first, then the request.
+    (agent-session-hub--note-input "\u3042\u300c")
+    (agent-session-hub-request-pair "\u300c" "\u300d")
+    (should (equal (reverse sent) (list "\u300d" (list 1 'left))))
+    ;; Request first, then the opener.
+    (setq sent nil)
+    (agent-session-hub-request-pair "(" ")")
+    (should-not sent)
+    (agent-session-hub--note-input "(")
+    (should (equal (reverse sent) (list ")" (list 1 'left))))
+    ;; A request whose opener never comes is dropped.
+    (setq sent nil)
+    (agent-session-hub-request-pair "(" ")")
+    (agent-session-hub--note-input "x")
+    (agent-session-hub--note-input "(")
+    (should-not sent)))
+
 ;;; agent-session-hub-test.el ends here
