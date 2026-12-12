@@ -631,8 +631,112 @@ agents use ESC to interrupt or to go back in the conversation."
       (user-error "No running session in this buffer"))
     (agent-session-hub--send-string process "\e")))
 
+(defun agent-session-hub--line-text-end (pos)
+  "Return the end of the text on POS's line, before trailing spaces."
+  (save-excursion
+    (goto-char pos)
+    (end-of-line)
+    (skip-chars-backward " " (line-beginning-position))
+    (point)))
+
+(defun agent-session-hub--terminal-width ()
+  "Return the column count of the current buffer's terminal."
+  (if (bound-and-true-p eat-terminal)
+      (car (eat-term-size eat-terminal))
+    (window-max-chars-per-line)))
+
+(defun agent-session-hub--prompt-offset (from to &optional indent)
+  "Return how many characters the agent's cursor moves from FROM to TO.
+FROM and TO are buffer positions in a prompt drawn by the agent.  The
+result is negative when TO is before FROM, and nil when a line of box
+characters lies between them, that is, TO is outside the prompt.
+Hidden fillers of wide characters and the trailing spaces of a line do
+not count.  A line break counts as one character after a short line, a
+typed newline, and as none after a full line, a wrap.  INDENT, default
+2, columns at the start of a continuation line are the prompt's margin."
+  (let* ((indent (or indent 2))
+         (beg (min from to)) (end (max from to))
+         (count 0) (p beg))
+    (catch 'outside
+      (save-excursion
+        (goto-char beg)
+        (when (re-search-forward "\u2500\u2500\u2500" end t)
+          (throw 'outside nil)))
+      (while (< p end)
+        (let ((c (char-after p)))
+          (cond
+           ((get-text-property p 'eat--t-invisible-space))
+           ((eq c ?\n)
+            (let ((full (save-excursion
+                          (goto-char p)
+                          (>= (string-width
+                               (buffer-substring-no-properties
+                                (line-beginning-position)
+                                (agent-session-hub--line-text-end p)))
+                              (1- (agent-session-hub--terminal-width))))))
+              (unless full (setq count (1+ count))))
+            (let ((skip (save-excursion
+                          (goto-char (1+ p))
+                          (skip-chars-forward " " (min end (+ (point) indent))))))
+              (setq p (+ p skip))))
+           ((>= p (agent-session-hub--line-text-end p)))
+           (t (setq count (1+ count)))))
+        (setq p (1+ p)))
+      (if (< to from) (- count) count))))
+
+(declare-function eat-term-input-event "eat" (terminal n event &optional ref-pos))
+(declare-function eat-term-display-cursor "eat" (terminal))
+
+(defun agent-session-hub-mouse-move-cursor (event)
+  "Move the agent's input cursor to where EVENT clicked.
+The terminal ignores Emacs's point, so typing after a plain click would
+still insert at the old place; this sends the arrow keys that take the
+agent's cursor there.  Elsewhere it acts as `mouse-set-point'."
+  (interactive "e")
+  (mouse-set-point event)
+  (let* ((posn (event-start event))
+         (to (posn-point posn))
+         (term (bound-and-true-p eat-terminal))
+         (process (get-buffer-process (current-buffer)))
+         (from (and term (eat-term-display-cursor term)))
+         (offset (and from to (process-live-p process)
+                      (agent-session-hub--typing-state-p)
+                      (agent-session-hub--prompt-offset from to))))
+    (when (and offset (/= offset 0))
+      (eat-term-input-event term (abs offset) (if (< offset 0) 'left 'right))
+      (agent-session-hub--correct-cursor
+       (current-buffer) (copy-marker to) (abs offset) 2))))
+
+(defcustom agent-session-hub-cursor-correct-delay 0.2
+  "Seconds to wait for the agent's redraw before checking a mouse move."
+  :type 'number)
+
+(defun agent-session-hub--correct-cursor (buffer target last tries)
+  "Send more arrow keys if BUFFER's cursor missed marker TARGET.
+The offset estimate can be off by one at each wrapped line, so after
+the agent redraws, the remaining distance is sent again, TRIES more
+times at most and only while it shrinks below LAST."
+  (run-at-time
+   agent-session-hub-cursor-correct-delay nil
+   (lambda ()
+     (when (and (buffer-live-p buffer) (> tries 0))
+       (with-current-buffer buffer
+         (let* ((term (bound-and-true-p eat-terminal))
+                (from (and term (eat-term-display-cursor term)))
+                (offset (and from (marker-buffer target)
+                             (agent-session-hub--prompt-offset
+                              from (marker-position target)))))
+           (if (and offset (/= offset 0) (< (abs offset) last))
+               (progn
+                 (eat-term-input-event term (abs offset)
+                                       (if (< offset 0) 'left 'right))
+                 (agent-session-hub--correct-cursor
+                  buffer target (abs offset) (1- tries)))
+             (set-marker target nil))))))))
+
 (defvar agent-session-hub-buffer-mode-map
   (let ((map (make-sparse-keymap)))
+    (define-key map [mouse-1] #'agent-session-hub-mouse-move-cursor)
     (define-key map (kbd "C-c <escape>") #'agent-session-hub-send-escape)
     (define-key map (kbd "C-c ESC") #'agent-session-hub-send-escape)
     map)

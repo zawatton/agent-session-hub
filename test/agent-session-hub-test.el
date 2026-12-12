@@ -191,6 +191,32 @@ even when it had drifted away before."
     (should-not track-mouse)
     (should-not (bound-and-true-p eat--mouse-movement-mode))))
 
+(ert-deftest agent-session-hub-test-prompt-offset ()
+  "Character offsets inside a drawn prompt."
+  (with-temp-buffer
+    (cl-letf (((symbol-function 'agent-session-hub--terminal-width) (lambda () 10)))
+      ;; Line 1 is full (a wrap), line 2 ends short (a typed newline).
+      (insert "> abcdefgh\n  ijk     \n  lm")
+      (let ((a (+ (point-min) 2))     ; on "a"
+            (i (+ (point-min) 13))    ; on "i"
+            (k (+ (point-min) 15))    ; on "k"
+            (l (+ (point-min) 24)))   ; on "l"
+        (should (= 2 (agent-session-hub--prompt-offset a (+ a 2))))
+        (should (= -2 (agent-session-hub--prompt-offset (+ a 2) a)))
+        (should (= 8 (agent-session-hub--prompt-offset a i)))
+        ;; Past the text end clamps to it, then the newline counts once.
+        (should (= 4 (agent-session-hub--prompt-offset i l)))
+        (should (= 1 (agent-session-hub--prompt-offset k (+ k 3))))))
+    ;; Wide char: its hidden filler does not count.
+    (erase-buffer)
+    (insert "x\u3042 y")
+    (put-text-property 3 4 'eat--t-invisible-space t)
+    (should (= 2 (agent-session-hub--prompt-offset 1 4)))
+    ;; A box line between the positions means outside the prompt.
+    (erase-buffer)
+    (insert "out\n\u2500\u2500\u2500\u2500\n> in")
+    (should-not (agent-session-hub--prompt-offset 2 (point-max)))))
+
 (ert-deftest agent-session-hub-test-broker-cwd-upcases-drive ()
   "A lower-case drive letter in the cwd reaches the broker upper-cased."
   (should (equal (agent-session-hub--broker-command
