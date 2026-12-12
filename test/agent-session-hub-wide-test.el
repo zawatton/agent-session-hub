@@ -137,15 +137,66 @@ must time out in the child."
                      (lambda (_t s) (push s fed)))
                     ((symbol-function 'agent-session-hub--follow-windows)
                      #'ignore)
-                    ((symbol-function 'eat-term-redisplay) #'ignore))
+                    ((symbol-function 'eat-term-redisplay) #'ignore)
+                    ((symbol-function 'eat-term-size) (lambda (_) '(80 . 24))))
             (agent-session-hub--filter proc "one")
             (agent-session-hub--filter proc "two")
             (should agent-session-hub--timer)
             (agent-session-hub--drain buf)
-            (should (equal (reverse fed) '("one" "two")))
+            (should (equal (reverse fed) '("onetwo")))
             (should-not agent-session-hub--queue)
             (should-not agent-session-hub--timer)))
       (delete-process proc)
       (kill-buffer buf))))
+
+(ert-deftest agent-session-hub-test-drain-budget ()
+  "A drain stops at its time budget and leaves the rest queued in order."
+  (let* ((buf (generate-new-buffer " *ash-budget*"))
+         (fed nil)
+         (clock 0.0)
+         (agent-session-hub--clock (lambda () clock)))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local eat-terminal 'fake)
+          (setq agent-session-hub--queue (list (make-string 10000 ?b)))
+          (cl-letf (((symbol-function 'agent-session-hub--process-output)
+                     (lambda (_term s) (push s fed) (setq clock (+ clock 0.03))))
+                    ((symbol-function 'eat-term-redisplay) #'ignore)
+                    ((symbol-function 'eat-term-size) (lambda (_) '(80 . 24)))
+                    ((symbol-function 'agent-session-hub--follow-windows)
+                     (lambda () nil))
+                    ((symbol-function 'agent-session-hub--synchronize-scroll)
+                     #'ignore))
+            (agent-session-hub--drain buf)
+            ;; Two steps fit in 0.05 s; the chunk is fed 4096 at a time.
+            (should (equal (mapcar #'length (reverse fed)) '(4096 4096)))
+            (should (equal (mapcar #'length agent-session-hub--queue)
+                           '(1808)))
+            (should (timerp agent-session-hub--timer))
+            (cancel-timer agent-session-hub--timer)
+            (setq agent-session-hub--timer nil)
+            (agent-session-hub--drain buf)
+            (should (equal (mapcar #'length (reverse fed))
+                           '(4096 4096 1808)))
+            (should-not agent-session-hub--queue)
+            (should-not agent-session-hub--timer)))
+      (kill-buffer buf))))
+
+(ert-deftest agent-session-hub-test-skip-stale-frames ()
+  (let* ((start agent-session-hub--frame-start)
+         (frame (lambda (tag) (concat start (mapconcat (lambda (_) tag)
+                                                       '(1 2 3) "\n"))))
+         (title "\e]0;T\a")
+         (text (concat "old" "\e[?2004h" (funcall frame "A") title
+                       (funcall frame "B") (funcall frame "C"))))
+    ;; Rows 3: each repaint holds 2 line feeds, so it is whole.
+    (should (equal (agent-session-hub--skip-stale-frames text 3)
+                   (concat "\e[?2004h" title (funcall frame "C"))))
+    ;; A last repaint cut short keeps the whole one before it.
+    (should (equal (agent-session-hub--skip-stale-frames
+                    (concat (funcall frame "A") start "B") 3)
+                   (concat (funcall frame "A") start "B")))
+    ;; Too few line feeds for the screen: nothing is dropped.
+    (should (equal (agent-session-hub--skip-stale-frames text 10) text))))
 
 ;;; agent-session-hub-wide-test.el ends here
