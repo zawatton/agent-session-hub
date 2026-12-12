@@ -180,6 +180,17 @@ even when it had drifted away before."
       (delete-process proc)
       (kill-buffer buf))))
 
+(ert-deftest agent-session-hub-test-mouse-reporting-off ()
+  "Hub buffers ignore an agent's request to report all mouse motion."
+  (with-temp-buffer
+    (eat-mode)
+    (setq-local eat--semi-char-mode t)
+    (let ((agent-session-hub-terminal-mouse nil))
+      (agent-session-hub--set-mouse))
+    (eat--grab-mouse nil :all)
+    (should-not track-mouse)
+    (should-not (bound-and-true-p eat--mouse-movement-mode))))
+
 (ert-deftest agent-session-hub-test-broker-cwd-upcases-drive ()
   "A lower-case drive letter in the cwd reaches the broker upper-cased."
   (should (equal (agent-session-hub--broker-command

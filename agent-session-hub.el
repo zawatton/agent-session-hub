@@ -119,6 +119,14 @@ FORCE_COLOR makes Node.js agents such as Claude Code use colours,
 which they otherwise turn off behind the Windows pty broker."
   :type '(repeat string))
 
+(defcustom agent-session-hub-terminal-mouse nil
+  "Non-nil lets agents in hub buffers receive mouse events.
+Claude Code turns on reporting of every mouse movement on each redraw,
+so with this on, moving the mouse over a session window sends a stream
+of events that the agent redraws for and that keys queue behind.  With
+nil the mouse works as in any Emacs buffer."
+  :type 'boolean)
+
 (defcustom agent-session-hub-ambiguous-width 1
   "Column width of East Asian ambiguous characters in hub buffers.
 Agents and tmux count box drawing, `…' and `●' as one column, but a
@@ -434,6 +442,16 @@ past the window edge and wrap it, shifting every line below."
 (defvar-local agent-session-hub--faint-cookie nil
   "Face remapping cookie of `agent-session-hub--set-faint-face'.")
 
+(declare-function eat--grab-mouse "eat" (terminal mode))
+
+(defun agent-session-hub--set-mouse ()
+  "Apply `agent-session-hub-terminal-mouse' to the current buffer.
+Also drops a mouse mode the agent already requested."
+  (unless agent-session-hub-terminal-mouse
+    (setq-local eat-enable-mouse nil)
+    (when (bound-and-true-p eat--mouse-grabbing-type)
+      (eat--grab-mouse nil nil))))
+
 (defun agent-session-hub--set-faint-face ()
   "Draw faint (SGR 2) text in the current buffer like the `shadow' face.
 eat's `eat-term-faint' has no colour of its own, so agents' dim
@@ -450,6 +468,7 @@ A non-nil CWD is the working directory of COMMAND."
     (agent-session-hub--set-line-display)
     (agent-session-hub--set-faint-face)
     (setq agent-session-hub--hub-buffer t)
+    (agent-session-hub--set-mouse)
     (agent-session-hub-buffer-mode 1)
     (agent-session-hub--init-evil-state))
   (if (eq system-type 'windows-nt)
