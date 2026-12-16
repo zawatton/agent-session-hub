@@ -565,33 +565,43 @@ STR must contain at least one character wider than one column."
       (agent-session-hub--feed-wide terminal output)
     (eat-term-process-output terminal output)))
 
-;; tmux started with -T sync (see `agent-session-hub-tmux-client-features')
-;; wraps each screen update in these marks.  Drawing half an update moves
-;; point, and with it the cursor and an input method's preedit, to
-;; wherever tmux was writing, so the text being typed jumps around.
+;; A program redrawing its screen moves the cursor to each place it
+;; writes and back.  Drawing half a redraw moves point, and with it the
+;; cursor and an input method's preedit, to wherever the program was
+;; writing, so the text being typed jumps around.  So output from the
+;; start of an unfinished redraw is held back.  A redraw is marked by
+;; synchronized output (tmux with -T sync, see
+;; `agent-session-hub-tmux-client-features', wraps full redraws in it)
+;; or by the cursor being hidden while it is drawn, which both tmux and
+;; ConPTY do for every update.  ConPTY drops synchronized output marks.
 
-(defconst agent-session-hub--sync-begin "\e[?2026h"
-  "Mark that opens a synchronized screen update.")
+(defconst agent-session-hub--update-marks
+  '(("\e[?2026h" . "\e[?2026l")
+    ("\e[?25l" . "\e[?25h"))
+  "Pairs of strings that open and close a screen update.")
 
-(defconst agent-session-hub--sync-end "\e[?2026l"
-  "Mark that closes a synchronized screen update.")
-
-(defconst agent-session-hub--sync-max-hold 0.25
-  "Seconds an unfinished synchronized update is held back at most.")
+(defconst agent-session-hub--sync-max-hold 0.1
+  "Seconds an unfinished screen update is held back at most.
+A program that keeps the cursor hidden is shown this much late.")
 
 (defvar-local agent-session-hub--sync-held-since nil
-  "Time an unfinished synchronized update was first held back, or nil.")
+  "Time an unfinished screen update was first held back, or nil.")
 
 (defun agent-session-hub--open-update-start (output)
-  "Return the index in OUTPUT of a synchronized update it does not close.
-Return nil when every update in OUTPUT is complete."
-  (let ((begin nil) (pos 0))
-    (while (setq pos (string-search agent-session-hub--sync-begin output pos))
-      (setq begin pos
-            pos (1+ pos)))
-    (and begin
-         (not (string-search agent-session-hub--sync-end output begin))
-         begin)))
+  "Return the index in OUTPUT of a screen update it does not close.
+Return nil when every update in OUTPUT is complete.  Updates are
+delimited by `agent-session-hub--update-marks'."
+  (let (start)
+    (pcase-dolist (`(,open . ,close) agent-session-hub--update-marks)
+      (let ((begin nil) (pos 0))
+        (while (setq pos (string-search open output pos))
+          (setq begin pos
+                pos (1+ pos)))
+        (when (and begin
+                   (not (string-search close output begin))
+                   (or (null start) (< begin start)))
+          (setq start begin))))
+    start))
 
 (defun agent-session-hub--split-chunks (chunks pos)
   "Split the strings CHUNKS at index POS of their concatenation.

@@ -125,7 +125,14 @@ even when it had drifted away before."
                "a\e[?2026hb\e[?2026lc"))
   (should (eql (agent-session-hub--open-update-start
                 "a\e[?2026hb\e[?2026lc\e[?2026hd")
-               19)))
+               19))
+  ;; The cursor hidden while drawing marks an update too.
+  (should-not (agent-session-hub--open-update-start "\e[?25lab\e[?25h"))
+  (should (eql (agent-session-hub--open-update-start "a\e[?25lb") 1))
+  ;; The earliest open update wins.
+  (should (eql (agent-session-hub--open-update-start
+                "a\e[?25lb\e[?2026hc")
+               1)))
 
 (ert-deftest agent-session-hub-test-split-chunks ()
   "Chunks are kept whole except the one the split falls inside."
