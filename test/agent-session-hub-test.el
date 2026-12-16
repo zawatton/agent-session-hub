@@ -118,16 +118,23 @@ even when it had drifted away before."
     (should (= (point) (eat-term-display-cursor eat-terminal)))
     (should (= (point) (+ (point-min) 5)))))
 
-(ert-deftest agent-session-hub-test-split-open-update ()
-  "Only a trailing synchronized update without its end mark is held."
-  (should (equal (agent-session-hub--split-open-update "ab")
-                 '("ab")))
-  (should (equal (agent-session-hub--split-open-update
-                  "a\e[?2026hb\e[?2026lc")
-                 '("a\e[?2026hb\e[?2026lc")))
-  (should (equal (agent-session-hub--split-open-update
-                  "a\e[?2026hb\e[?2026lc\e[?2026hd")
-                 '("a\e[?2026hb\e[?2026lc" . "\e[?2026hd"))))
+(ert-deftest agent-session-hub-test-open-update-start ()
+  "Only a trailing synchronized update without its end mark is found."
+  (should-not (agent-session-hub--open-update-start "ab"))
+  (should-not (agent-session-hub--open-update-start
+               "a\e[?2026hb\e[?2026lc"))
+  (should (eql (agent-session-hub--open-update-start
+                "a\e[?2026hb\e[?2026lc\e[?2026hd")
+               19)))
+
+(ert-deftest agent-session-hub-test-split-chunks ()
+  "Chunks are kept whole except the one the split falls inside."
+  (should (equal (agent-session-hub--split-chunks '("ab" "cd" "ef") 3)
+                 '(("ab" "c") "d" "ef")))
+  (should (equal (agent-session-hub--split-chunks '("ab" "cd") 2)
+                 '(("ab") "cd")))
+  (should (equal (agent-session-hub--split-chunks '("ab" "cd") 0)
+                 '(nil "ab" "cd"))))
 
 (ert-deftest agent-session-hub-test-drain-holds-open-update ()
   "An unfinished synchronized update is not drawn until its end arrives,

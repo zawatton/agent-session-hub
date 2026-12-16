@@ -582,17 +582,29 @@ STR must contain at least one character wider than one column."
 (defvar-local agent-session-hub--sync-held-since nil
   "Time an unfinished synchronized update was first held back, or nil.")
 
-(defun agent-session-hub--split-open-update (output)
-  "Split OUTPUT before a synchronized update that it does not close.
-Return (READY . HELD); HELD is nil when every update is complete."
+(defun agent-session-hub--open-update-start (output)
+  "Return the index in OUTPUT of a synchronized update it does not close.
+Return nil when every update in OUTPUT is complete."
   (let ((begin nil) (pos 0))
     (while (setq pos (string-search agent-session-hub--sync-begin output pos))
       (setq begin pos
             pos (1+ pos)))
-    (if (and begin
-             (not (string-search agent-session-hub--sync-end output begin)))
-        (cons (substring output 0 begin) (substring output begin))
-      (cons output nil))))
+    (and begin
+         (not (string-search agent-session-hub--sync-end output begin))
+         begin)))
+
+(defun agent-session-hub--split-chunks (chunks pos)
+  "Split the strings CHUNKS at index POS of their concatenation.
+Return (BEFORE . AFTER), two lists of strings.  The chunks themselves
+stay as they are, except the one POS falls inside."
+  (let (before)
+    (while (and chunks (>= pos (length (car chunks))))
+      (setq pos (- pos (length (car chunks))))
+      (push (pop chunks) before))
+    (when (and chunks (> pos 0))
+      (push (substring (car chunks) 0 pos) before)
+      (setq chunks (cons (substring (car chunks) pos) (cdr chunks))))
+    (cons (nreverse before) chunks)))
 
 (defun agent-session-hub--drain (buffer &optional flush)
   "Process the queued output of BUFFER and redisplay its terminal.
@@ -604,27 +616,30 @@ for up to `agent-session-hub--sync-max-hold' seconds, unless FLUSH."
         (cancel-timer agent-session-hub--timer)
         (setq agent-session-hub--timer nil))
       (when (and agent-session-hub--queue eat-terminal)
-        (let* ((output (apply #'concat (nreverse agent-session-hub--queue)))
-               (split (agent-session-hub--split-open-update output)))
+        (let* ((chunks (nreverse agent-session-hub--queue))
+               (begin (agent-session-hub--open-update-start
+                       (apply #'concat chunks))))
           (setq agent-session-hub--queue nil)
-          (if (and (cdr split) (not flush)
+          (if (and begin (not flush)
                    (or (null agent-session-hub--sync-held-since)
                        (< (- (float-time) agent-session-hub--sync-held-since)
                           agent-session-hub--sync-max-hold)))
-              (progn
+              (let ((split (agent-session-hub--split-chunks chunks begin)))
                 (unless agent-session-hub--sync-held-since
                   (setq agent-session-hub--sync-held-since (float-time)))
-                (setq agent-session-hub--queue (list (cdr split))
+                (setq agent-session-hub--queue (reverse (cdr split))
                       agent-session-hub--timer
                       (run-with-timer agent-session-hub--filter-interval nil
                                       #'agent-session-hub--drain buffer)
-                      output (car split)))
+                      chunks (car split)))
             (setq agent-session-hub--sync-held-since nil))
-          (unless (string-empty-p output)
-            (agent-session-hub--show-output output)))))))
+          (when chunks
+            (agent-session-hub--show-output chunks)))))))
 
-(defun agent-session-hub--show-output (output)
-  "Feed OUTPUT to this buffer's terminal and redisplay it."
+(defun agent-session-hub--show-output (chunks)
+  "Feed the strings CHUNKS to this buffer's terminal and redisplay it.
+Each chunk is fed on its own, as it arrived: eat does not give the
+same screen for every way of cutting a stream that has wide characters."
   (let ((inhibit-read-only t)
         (inhibit-modification-hooks t)
         (inhibit-quit t)
@@ -632,7 +647,8 @@ for up to `agent-session-hub--sync-max-hold' seconds, unless FLUSH."
         (windows (agent-session-hub--follow-windows)))
     (save-restriction
       (widen)
-      (agent-session-hub--process-output eat-terminal output)
+      (dolist (chunk chunks)
+        (agent-session-hub--process-output eat-terminal chunk))
       (eat-term-redisplay eat-terminal))
     ;; Move point and window points to the terminal cursor, as eat's
     ;; own output queue does.  Input methods draw their preedit and

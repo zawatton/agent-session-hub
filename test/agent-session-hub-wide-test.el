@@ -142,7 +142,7 @@ must time out in the child."
             (agent-session-hub--filter proc "two")
             (should agent-session-hub--timer)
             (agent-session-hub--drain buf)
-            (should (equal (reverse fed) '("onetwo")))
+            (should (equal (reverse fed) '("one" "two")))
             (should-not agent-session-hub--queue)
             (should-not agent-session-hub--timer)))
       (delete-process proc)
