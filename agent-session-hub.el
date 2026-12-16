@@ -115,6 +115,14 @@ See `agent-session-hub-rename'."
   :type 'file
   :group 'agent-session-hub)
 
+(defcustom agent-session-hub-tmux-client-features "sync"
+  "Terminal features passed to the remote tmux client with -T, or nil.
+With \"sync\", tmux wraps each screen update in synchronized output
+marks and the hub shows only whole updates, so text being typed does
+not jump while the agent redraws.  -T needs tmux 3.2 or later."
+  :type '(choice (const :tag "None" nil) string)
+  :group 'agent-session-hub)
+
 (defcustom agent-session-hub-reconnect-delay 15
   "Seconds before reattaching a remote session whose ssh dropped.
 nil disables reconnection."
@@ -384,7 +392,10 @@ untrusted project with no sessions to resume."
     (user-error "Invalid session name: %s" session))
   (list (agent-session-hub--ssh-program) "-t"
         (plist-get host-plist :destination)
-        (format "tmux new -A -s %s" session)))
+        (if agent-session-hub-tmux-client-features
+            (format "tmux -T %s new -A -s %s"
+                    agent-session-hub-tmux-client-features session)
+          (format "tmux new -A -s %s" session))))
 
 (defun agent-session-hub--spawn-broker (buffer name command &optional cwd)
   "Run COMMAND (PROGRAM . ARGS) in BUFFER through the pty broker.
@@ -554,31 +565,80 @@ STR must contain at least one character wider than one column."
       (agent-session-hub--feed-wide terminal output)
     (eat-term-process-output terminal output)))
 
-(defun agent-session-hub--drain (buffer)
-  "Process the queued output of BUFFER and redisplay its terminal."
+;; tmux started with -T sync (see `agent-session-hub-tmux-client-features')
+;; wraps each screen update in these marks.  Drawing half an update moves
+;; point, and with it the cursor and an input method's preedit, to
+;; wherever tmux was writing, so the text being typed jumps around.
+
+(defconst agent-session-hub--sync-begin "\e[?2026h"
+  "Mark that opens a synchronized screen update.")
+
+(defconst agent-session-hub--sync-end "\e[?2026l"
+  "Mark that closes a synchronized screen update.")
+
+(defconst agent-session-hub--sync-max-hold 0.25
+  "Seconds an unfinished synchronized update is held back at most.")
+
+(defvar-local agent-session-hub--sync-held-since nil
+  "Time an unfinished synchronized update was first held back, or nil.")
+
+(defun agent-session-hub--split-open-update (output)
+  "Split OUTPUT before a synchronized update that it does not close.
+Return (READY . HELD); HELD is nil when every update is complete."
+  (let ((begin nil) (pos 0))
+    (while (setq pos (string-search agent-session-hub--sync-begin output pos))
+      (setq begin pos
+            pos (1+ pos)))
+    (if (and begin
+             (not (string-search agent-session-hub--sync-end output begin)))
+        (cons (substring output 0 begin) (substring output begin))
+      (cons output nil))))
+
+(defun agent-session-hub--drain (buffer &optional flush)
+  "Process the queued output of BUFFER and redisplay its terminal.
+A trailing synchronized update that is not complete yet stays queued
+for up to `agent-session-hub--sync-max-hold' seconds, unless FLUSH."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (when agent-session-hub--timer
         (cancel-timer agent-session-hub--timer)
         (setq agent-session-hub--timer nil))
       (when (and agent-session-hub--queue eat-terminal)
-        (let ((inhibit-read-only t)
-              (inhibit-modification-hooks t)
-              (inhibit-quit t)
-              (buffer-undo-list t)
-              (windows (agent-session-hub--follow-windows))
-              (chunks (nreverse agent-session-hub--queue)))
+        (let* ((output (apply #'concat (nreverse agent-session-hub--queue)))
+               (split (agent-session-hub--split-open-update output)))
           (setq agent-session-hub--queue nil)
-          (save-restriction
-            (widen)
-            (dolist (chunk chunks)
-              (agent-session-hub--process-output eat-terminal chunk))
-            (eat-term-redisplay eat-terminal))
-          ;; Move point and window points to the terminal cursor, as
-          ;; eat's own output queue does.  Input methods draw their
-          ;; preedit and candidates at point.
-          (agent-session-hub--synchronize-scroll windows)
-          (run-hooks 'eat-update-hook))))))
+          (if (and (cdr split) (not flush)
+                   (or (null agent-session-hub--sync-held-since)
+                       (< (- (float-time) agent-session-hub--sync-held-since)
+                          agent-session-hub--sync-max-hold)))
+              (progn
+                (unless agent-session-hub--sync-held-since
+                  (setq agent-session-hub--sync-held-since (float-time)))
+                (setq agent-session-hub--queue (list (cdr split))
+                      agent-session-hub--timer
+                      (run-with-timer agent-session-hub--filter-interval nil
+                                      #'agent-session-hub--drain buffer)
+                      output (car split)))
+            (setq agent-session-hub--sync-held-since nil))
+          (unless (string-empty-p output)
+            (agent-session-hub--show-output output)))))))
+
+(defun agent-session-hub--show-output (output)
+  "Feed OUTPUT to this buffer's terminal and redisplay it."
+  (let ((inhibit-read-only t)
+        (inhibit-modification-hooks t)
+        (inhibit-quit t)
+        (buffer-undo-list t)
+        (windows (agent-session-hub--follow-windows)))
+    (save-restriction
+      (widen)
+      (agent-session-hub--process-output eat-terminal output)
+      (eat-term-redisplay eat-terminal))
+    ;; Move point and window points to the terminal cursor, as eat's
+    ;; own output queue does.  Input methods draw their preedit and
+    ;; candidates at point.
+    (agent-session-hub--synchronize-scroll windows)
+    (run-hooks 'eat-update-hook)))
 
 (defun agent-session-hub--terminal-visible-p (window)
   "Return non-nil if WINDOW showed the whole terminal display.
@@ -855,7 +915,7 @@ exits otherwise and is left alone."
 A dropped connection is reattached after
 `agent-session-hub-reconnect-delay' seconds; a failed attempt drops
 again and retries the same way."
-  (agent-session-hub--drain (process-buffer process))
+  (agent-session-hub--drain (process-buffer process) t)
   (eat--sentinel process message)
   (when (agent-session-hub--reconnect-p (process-buffer process)
                                         (process-status process)

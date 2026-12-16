@@ -118,6 +118,52 @@ even when it had drifted away before."
     (should (= (point) (eat-term-display-cursor eat-terminal)))
     (should (= (point) (+ (point-min) 5)))))
 
+(ert-deftest agent-session-hub-test-split-open-update ()
+  "Only a trailing synchronized update without its end mark is held."
+  (should (equal (agent-session-hub--split-open-update "ab")
+                 '("ab")))
+  (should (equal (agent-session-hub--split-open-update
+                  "a\e[?2026hb\e[?2026lc")
+                 '("a\e[?2026hb\e[?2026lc")))
+  (should (equal (agent-session-hub--split-open-update
+                  "a\e[?2026hb\e[?2026lc\e[?2026hd")
+                 '("a\e[?2026hb\e[?2026lc" . "\e[?2026hd"))))
+
+(ert-deftest agent-session-hub-test-drain-holds-open-update ()
+  "An unfinished synchronized update is not drawn until its end arrives,
+and is drawn anyway once held too long or on FLUSH."
+  (with-temp-buffer
+    (eat-mode)
+    (let ((inhibit-read-only t))
+      (setq eat-terminal (eat-term-make (current-buffer) (point)))
+      (eat-term-resize eat-terminal 20 3)
+      (eat-term-redisplay eat-terminal))
+    (unwind-protect
+        (progn
+          (setq agent-session-hub--queue (list "\e[?2026hab" "x"))
+          (agent-session-hub--drain (current-buffer))
+          (should (string-prefix-p "x" (buffer-string)))
+          (should-not (string-search "ab" (buffer-string)))
+          (should agent-session-hub--timer)
+          (push "cd\e[?2026l" agent-session-hub--queue)
+          (agent-session-hub--drain (current-buffer))
+          (should (string-prefix-p "xabcd" (buffer-string)))
+          (should-not agent-session-hub--sync-held-since)
+          ;; Held too long.
+          (setq agent-session-hub--queue (list "\e[?2026he"))
+          (agent-session-hub--drain (current-buffer))
+          (should-not (string-search "e" (buffer-string)))
+          (setq agent-session-hub--sync-held-since
+                (- (float-time) 1.0))
+          (agent-session-hub--drain (current-buffer))
+          (should (string-prefix-p "xabcde" (buffer-string)))
+          ;; FLUSH draws at once.
+          (setq agent-session-hub--queue (list "\e[?2026hf"))
+          (agent-session-hub--drain (current-buffer) t)
+          (should (string-prefix-p "xabcdef" (buffer-string))))
+      (when agent-session-hub--timer
+        (cancel-timer agent-session-hub--timer)))))
+
 (ert-deftest agent-session-hub-test-line-display-unwrapped ()
   "Hub buffers truncate instead of wrapping, even under visual-line-mode."
   (with-temp-buffer
@@ -279,7 +325,10 @@ even when it had drifted away before."
 (ert-deftest agent-session-hub-test-spawn-size-tmux-command ()
   (let ((agent-session-hub-ssh-program "ssh"))
     (should (equal (agent-session-hub--tmux-command ash-test--host "s-1")
-                   '("ssh" "-t" "dest1" "tmux new -A -s s-1")))
+                   '("ssh" "-t" "dest1" "tmux -T sync new -A -s s-1")))
+    (let ((agent-session-hub-tmux-client-features nil))
+      (should (equal (agent-session-hub--tmux-command ash-test--host "s-1")
+                     '("ssh" "-t" "dest1" "tmux new -A -s s-1"))))
     (should-error (agent-session-hub--tmux-command ash-test--host "a b;x")
                   :type 'user-error)))
 
