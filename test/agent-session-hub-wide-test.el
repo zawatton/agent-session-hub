@@ -233,4 +233,35 @@ the repair the hub does after a resize.  Signals if eat failed."
       (should (= messages 1))
       (should (string-prefix-p "okc" (buffer-string))))))
 
+;;;; Speed
+
+(defvar gcmh-mode)
+(defvar gcmh-high-cons-threshold)
+(defvar emojify-mode)
+
+(ert-deftest agent-session-hub-test-output-raises-gc-threshold ()
+  "Output raises gcmh's low threshold, and leaves it alone without gcmh."
+  (let ((gc-cons-threshold 16000000)
+        (gcmh-high-cons-threshold 128000000))
+    (let ((gcmh-mode nil))
+      (agent-session-hub--defer-gc)
+      (should (= gc-cons-threshold 16000000)))
+    (let ((gcmh-mode t))
+      (agent-session-hub--defer-gc)
+      (should (= gc-cons-threshold 128000000))
+      ;; A higher value, such as during startup, stays.
+      (setq gc-cons-threshold 256000000)
+      (agent-session-hub--defer-gc)
+      (should (= gc-cons-threshold 256000000)))))
+
+(ert-deftest agent-session-hub-test-emojify-off ()
+  "Hub buffers turn emojify off where it is on."
+  (let (calls)
+    (cl-letf (((symbol-function 'emojify-mode)
+               (lambda (&optional arg) (push arg calls))))
+      (let ((emojify-mode nil)) (agent-session-hub--disable-emojify))
+      (should-not calls)
+      (let ((emojify-mode t)) (agent-session-hub--disable-emojify))
+      (should (equal calls '(-1))))))
+
 ;;; agent-session-hub-wide-test.el ends here

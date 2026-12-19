@@ -8,13 +8,18 @@ E2E        ?=
 
 BATCH = $(EMACS) -Q --batch -L $(EAT_DIR) -L $(LISP_DIR) -L . -L test
 
-.PHONY: compile test e2e clean
+.PHONY: compile elc test e2e clean
 
 compile:
 	rm -f *.elc
 	$(BATCH) --eval '(setq byte-compile-error-on-warn t)' \
 	  -f batch-byte-compile $(wildcard agent-session-hub*.el)
 	rm -f *.elc
+
+# Compiled files for daily use.  Emacs loads them while they are newer than
+# the sources (load-prefer-newer), so run this again after a change.
+elc:
+	$(BATCH) -f batch-byte-compile $(wildcard agent-session-hub*.el)
 
 test:
 	$(BATCH) $(foreach t,$(wildcard test/*-test.el),-l $(t)) \

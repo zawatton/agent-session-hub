@@ -506,6 +506,18 @@ placeholders and suggestions looked like typed input."
     (setq agent-session-hub--faint-cookie
           (face-remap-add-relative 'eat-term-faint 'shadow))))
 
+(declare-function emojify-mode "emojify" (&optional arg))
+
+(defun agent-session-hub--disable-emojify ()
+  "Turn off `emojify-mode' in the current buffer.
+It searches every changed line for emojis at each redisplay, which is
+most of the redisplay time of a terminal, and its images do not have
+the width the program counts with."
+  (when (bound-and-true-p emojify-mode)
+    (emojify-mode -1)))
+
+(defvar agent-session-hub--hub-buffer)
+
 (defun agent-session-hub--spawn (buffer name command &optional cwd)
   "Run COMMAND (PROGRAM . ARGS) in the eat BUFFER as process NAME.
 A non-nil CWD is the working directory of COMMAND."
@@ -513,6 +525,7 @@ A non-nil CWD is the working directory of COMMAND."
     (setq agent-session-hub--pending-escape nil)
     (agent-session-hub--set-char-widths)
     (agent-session-hub--set-line-display)
+    (agent-session-hub--disable-emojify)
     (agent-session-hub--set-faint-face)
     (setq agent-session-hub--hub-buffer t)
     (agent-session-hub--set-mouse)
@@ -800,16 +813,14 @@ coordinates, or `buffer' to take the buffer position."
 (defun agent-session-hub--feed-piece (terminal piece &optional sequence)
   "Feed the string PIECE to TERMINAL, surviving errors of eat.
 A non-nil SEQUENCE says PIECE is one sequence for
-`agent-session-hub--prepare-sequence'.  After the piece the cursor is
-checked.  An error repairs the display and the output goes on."
+`agent-session-hub--prepare-sequence'.  An error repairs the display
+and the output goes on."
   (condition-case err
       (let ((live (agent-session-hub--live-term-p terminal)))
         (when (and sequence live (null (eat--t-term-parser-state terminal)))
           (setq piece (agent-session-hub--prepare-sequence terminal piece)))
         (when piece
-          (eat-term-process-output terminal piece))
-        (when live
-          (agent-session-hub--sync-cursor terminal)))
+          (eat-term-process-output terminal piece)))
     (error (agent-session-hub--recover terminal err))))
 
 (defun agent-session-hub--skip-last-cell (terminal)
@@ -911,7 +922,10 @@ output."
    ((let ((case-fold-search nil))
       (string-match-p agent-session-hub--split-regexp output))
     (agent-session-hub--feed-wide terminal output))
-   (t (agent-session-hub--feed-piece terminal output))))
+   (t (agent-session-hub--feed-piece terminal output)))
+  ;; Once per output, not per piece: that made every repaint slower.
+  (when (agent-session-hub--live-term-p terminal)
+    (agent-session-hub--sync-cursor terminal)))
 
 ;; A program redrawing its screen moves the cursor to each place it
 ;; writes and back.  Drawing half a redraw moves point, and with it the
@@ -994,10 +1008,24 @@ for up to `agent-session-hub--sync-max-hold' seconds, unless FLUSH."
           (when chunks
             (agent-session-hub--show-output chunks)))))))
 
+(defvar gcmh-high-cons-threshold)
+
+(defun agent-session-hub--defer-gc ()
+  "Use gcmh's high GC threshold while a terminal produces output.
+Output is processed in timers, so mostly while Emacs is idle, when gcmh
+keeps its low threshold.  Eat allocates about 2 MB for one repaint of
+CJK text; with a low threshold Emacs stopped to collect garbage every
+few repaints.  The next idle collection of gcmh lowers it again."
+  (when (and (bound-and-true-p gcmh-mode)
+             (numberp (bound-and-true-p gcmh-high-cons-threshold))
+             (< gc-cons-threshold gcmh-high-cons-threshold))
+    (setq gc-cons-threshold gcmh-high-cons-threshold)))
+
 (defun agent-session-hub--show-output (chunks)
   "Feed the strings CHUNKS to this buffer's terminal and redisplay it.
 Each chunk is fed on its own, as it arrived: eat does not give the
 same screen for every way of cutting a stream that has wide characters."
+  (agent-session-hub--defer-gc)
   (let ((inhibit-read-only t)
         (inhibit-modification-hooks t)
         (inhibit-quit t)
