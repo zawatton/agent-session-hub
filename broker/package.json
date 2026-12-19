@@ -1,0 +1,14 @@
+{
+  "name": "agent-session-hub-broker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ConPTY broker for agent-session-hub on native Windows Emacs",
+  "main": "broker.js",
+  "license": "GPL-3.0-or-later",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@lydell/node-pty": "^1.0.0"
+  }
+}

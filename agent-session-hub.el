@@ -80,8 +80,9 @@ the first `ssh' on `exec-path'."
 
 (defcustom agent-session-hub-broker-path nil
   "Path of the node-pty broker script, or nil to derive it.
-The derived path is ccih-pty-broker/broker.js below the
-custom-lisp directory of `user-emacs-directory'."
+A script at ccih-pty-broker/broker.js below the custom-lisp directory
+of `user-emacs-directory' is used if there is one, otherwise the
+broker/broker.js that comes with this package."
   :type '(choice (const :tag "Derive" nil) file)
   :group 'agent-session-hub)
 
@@ -416,14 +417,26 @@ at escape sequences always sees whole sequences.")
 
 ;;;; Spawning
 
+(defconst agent-session-hub--directory
+  (file-name-directory (or (macroexp-file-name) default-directory))
+  "Directory this package was loaded from.")
+
 (defun agent-session-hub--broker-js ()
   "Return the readable broker script path, or signal a user error."
-  (let ((js (or agent-session-hub-broker-path
-                (expand-file-name "custom-lisp/ccih-pty-broker/broker.js"
-                                  user-emacs-directory))))
+  (let* ((own (expand-file-name "custom-lisp/ccih-pty-broker/broker.js"
+                                user-emacs-directory))
+         (bundled (expand-file-name "broker/broker.js"
+                                    agent-session-hub--directory))
+         (js (or agent-session-hub-broker-path
+                 (if (file-readable-p own) own bundled))))
     (unless (file-readable-p js)
       (user-error "Broker script not found: %s (set `%s')"
                   js 'agent-session-hub-broker-path))
+    (when (and (equal js bundled)
+               (not (file-directory-p
+                     (expand-file-name "node_modules"
+                                       (file-name-directory js)))))
+      (user-error "Run `npm ci' in %s first" (file-name-directory js)))
     js))
 
 (defun agent-session-hub--node-executable ()

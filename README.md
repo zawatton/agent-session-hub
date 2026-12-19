@@ -32,20 +32,26 @@ Expect rough edges elsewhere.
 - For remote sessions: ssh with key login (listing sessions cannot ask for a
   password) and tmux on the host. The default settings need tmux 3.2 or later;
   set `agent-session-hub-tmux-client-features` to `nil` for older versions.
-- On Windows: Node.js and a pty broker script, see below.
+- On Windows: Node.js 18 or later, see below.
 
 ### Windows pty broker
 
 Native Windows Emacs has no pty, so the hub starts programs through a small
-Node.js script built on [node-pty](https://github.com/microsoft/node-pty).
-**This script is not part of the repository yet.** Set
-`agent-session-hub-broker-path` to one that
+Node.js script, `broker/broker.js`, built on
+[@lydell/node-pty](https://github.com/lydell/node-pty). Install its dependency
+once after cloning:
 
-- is called as `node broker.js --cols N --rows N [--cwd DIR] -- PROGRAM ARGS...`,
-- connects its standard input and output to the program's pty, and
-- resizes the pty when it reads the control line
-  `NUL CCIH:RESIZE COLS ROWS LF` (a NUL byte, the text, a line feed) on
-  standard input.
+```sh
+cd agent-session-hub/broker
+npm ci
+```
+
+To use another script, set `agent-session-hub-broker-path`. The header of
+`broker/broker.js` describes the arguments and the resize protocol.
+
+For debugging, the environment variable `CCIH_BROKER_DEBUG_LOG` names a file
+that receives all terminal input and output, including anything you type such as
+passwords. It is off by default.
 
 Other systems use eat's own pty support and need no broker.
 

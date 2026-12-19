@@ -10,7 +10,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 emacs_d="${ASH_EMACS_D:-$HOME/.emacs.d}"
 eat_dir="${EAT_DIR:-$emacs_d/external-packages/emacs-eat}"
 lisp_dir="${LISP_DIR:-$emacs_d/custom-lisp}"
-broker="${ASH_BROKER_PATH:-$lisp_dir/ccih-pty-broker/broker.js}"
+broker="${ASH_BROKER_PATH:-$root/broker/broker.js}"
 command -v cygpath >/dev/null 2>&1 && broker=$(cygpath -m "$broker")
 cd "$root" || exit 1
 ASH_BROKER_PATH="$broker" exec "${EMACS:-emacs}" -Q --batch \

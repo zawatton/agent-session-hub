@@ -302,6 +302,34 @@ and is drawn anyway once held too long or on FLUSH."
     (agent-session-hub-buffer-mode 1)
     (should (eq (key-binding (kbd "C-y")) #'eat-yank))))
 
+(ert-deftest agent-session-hub-test-broker-lookup ()
+  "The user's own broker wins over the bundled one, which needs npm."
+  (let* ((root (file-name-as-directory (make-temp-file "ash-broker-" t)))
+         (user-emacs-directory (expand-file-name "emacs/" root))
+         (agent-session-hub--directory (expand-file-name "pkg/" root))
+         (agent-session-hub-broker-path nil)
+         (own (expand-file-name "custom-lisp/ccih-pty-broker/broker.js"
+                                user-emacs-directory))
+         (bundled (expand-file-name "broker/broker.js"
+                                    agent-session-hub--directory)))
+    (unwind-protect
+        (progn
+          (should-error (agent-session-hub--broker-js) :type 'user-error)
+          (make-directory (file-name-directory bundled) t)
+          (write-region "" nil bundled nil 'quiet)
+          (should (string-match-p
+                   "npm ci" (cadr (should-error (agent-session-hub--broker-js)
+                                                :type 'user-error))))
+          (make-directory (expand-file-name
+                           "node_modules" (file-name-directory bundled)))
+          (should (equal (agent-session-hub--broker-js) bundled))
+          (make-directory (file-name-directory own) t)
+          (write-region "" nil own nil 'quiet)
+          (should (equal (agent-session-hub--broker-js) own))
+          (let ((agent-session-hub-broker-path bundled))
+            (should (equal (agent-session-hub--broker-js) bundled))))
+      (delete-directory root t))))
+
 (ert-deftest agent-session-hub-test-broker-cwd-upcases-drive ()
   "A lower-case drive letter in the cwd reaches the broker upper-cased."
   (should (equal (agent-session-hub--broker-command
