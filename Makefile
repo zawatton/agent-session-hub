@@ -8,7 +8,7 @@ E2E        ?=
 
 BATCH = $(EMACS) -Q --batch -L $(EAT_DIR) -L $(LISP_DIR) -L . -L test
 
-.PHONY: compile elc test e2e clean
+.PHONY: compile elc test test-broker e2e clean
 
 compile:
 	rm -f *.elc
@@ -24,6 +24,10 @@ elc:
 test:
 	$(BATCH) $(foreach t,$(wildcard test/*-test.el),-l $(t)) \
 	  --eval '(ert-run-tests-batch-and-exit $(if $(SELECTOR),"$(SELECTOR)",t))'
+
+# Windows only; needs `npm ci' in broker/ first.
+test-broker:
+	node test/broker-test.js
 
 # Convenience wrapper.  The ledger calls test/run-e2e.sh directly because
 # MSYS2 make drops the Windows environment that ssh and node need.

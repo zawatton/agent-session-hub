@@ -121,6 +121,7 @@ more agents can be added with `agent-session-hub-local-register-profile` and
 ```sh
 make compile EAT_DIR=/path/to/eat   # byte-compile with warnings as errors
 make test EAT_DIR=/path/to/eat      # unit tests, no network needed
+node test/broker-test.js            # Windows broker, after npm ci in broker/
 ASH_TEST_HOST=user@host sh test/run-e2e.sh open   # end-to-end, needs a host
 ```
 

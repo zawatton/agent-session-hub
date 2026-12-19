@@ -11,9 +11,8 @@
 //   node broker.js [--cols N] [--rows N] [--cwd PATH] -- <command> [args...]
 //
 // Resize protocol:
-//   A line `\x00CCIH:RESIZE <cols> <rows>\n' at the start of a chunk on stdin
-//   resizes the pty and is not forwarded.  Every other byte goes to the
-//   program unchanged.
+//   A line `\x00CCIH:RESIZE <cols> <rows>\n' on stdin resizes the pty and is
+//   not forwarded.  Every other byte goes to the program unchanged.
 //
 // Debugging:
 //   CCIH_BROKER_DEBUG_LOG=<path> appends all input and output to that file in
@@ -129,40 +128,59 @@ ptyProc.onExit(({ exitCode, signal }) => {
 
 // ---------- pipe our stdin -> child PTY input (with resize control protocol) ----------
 
-const RESIZE_MAGIC = Buffer.from([0x00, 0x43, 0x43, 0x49, 0x48, 0x3a, 0x52, 0x45, 0x53, 0x49, 0x5a, 0x45]);
-// = "\x00CCIH:RESIZE"
+// The message may share a chunk with other input or be split over chunks.
+const RESIZE_WORD = '\x00CCIH:RESIZE ';
+const RESIZE_LINE = /\x00CCIH:RESIZE +(\d{1,5}) +(\d{1,5})\r?\n/;
+const RESIZE_PARTIAL = /^\x00CCIH:RESIZE [\d \r]{0,16}$/;
+
+let held = Buffer.alloc(0);     // possible start of a resize message
+let heldTimer = null;
+
+function forward(buf) {
+  if (buf.length === 0) return;
+  dlog('>pty', buf);
+  try { ptyProc.write(buf); } catch (_) { /* ignore */ }
+}
+
+// Index where an unfinished resize message starts at the end of TEXT, or -1.
+function partialStart(text) {
+  const at = text.lastIndexOf('\x00');
+  if (at === -1) return -1;
+  const tail = text.slice(at);
+  return RESIZE_WORD.startsWith(tail) || RESIZE_PARTIAL.test(tail) ? at : -1;
+}
 
 process.stdin.on('data', (chunk) => {
   dlog('<stdin', chunk);
-  let buf = chunk;
+  clearTimeout(heldTimer);
+  let buf = Buffer.concat([held, chunk]);
+  held = Buffer.alloc(0);
 
-  // The broker may receive arbitrary chunk boundaries. We loop and pull off
-  // any leading resize control messages, then forward the remainder.
-  while (buf.length > 0) {
-    if (buf.length >= RESIZE_MAGIC.length &&
-        buf.slice(0, RESIZE_MAGIC.length).equals(RESIZE_MAGIC)) {
-      const nlIdx = buf.indexOf(0x0a, RESIZE_MAGIC.length);
-      if (nlIdx === -1) {
-        // Incomplete control message; drop the partial. (Resize commands are
-        // small and emitted intact; partial arrival is unlikely. Tolerating
-        // it correctly would require an internal buffer.)
-        return;
-      }
-      const argsStr = buf.slice(RESIZE_MAGIC.length, nlIdx).toString('ascii').trim();
-      const parts = argsStr.split(/\s+/);
-      const c = parseInt(parts[0], 10);
-      const r = parseInt(parts[1], 10);
-      if (Number.isFinite(c) && Number.isFinite(r) && c > 0 && r > 0) {
-        try { ptyProc.resize(c, r); } catch (_) { /* ignore */ }
-      }
-      buf = buf.slice(nlIdx + 1);
-      continue;
+  // latin1 keeps one character per byte, so indexes fit the buffer.
+  let m;
+  while ((m = RESIZE_LINE.exec(buf.toString('latin1')))) {
+    forward(buf.subarray(0, m.index));
+    const c = parseInt(m[1], 10);
+    const r = parseInt(m[2], 10);
+    if (c > 0 && r > 0) {
+      try { ptyProc.resize(c, r); } catch (_) { /* ignore */ }
     }
-    // No (more) control messages — forward the rest verbatim.
-    dlog('>pty', buf);
-    try { ptyProc.write(buf); } catch (_) { /* ignore */ }
+    buf = buf.subarray(m.index + m[0].length);
+  }
+
+  const at = partialStart(buf.toString('latin1'));
+  if (at === -1) {
+    forward(buf);
     return;
   }
+  forward(buf.subarray(0, at));
+  held = buf.subarray(at);
+  // A lone NUL is most likely the C-@ key, so it must not wait long.
+  heldTimer = setTimeout(() => {
+    const rest = held;
+    held = Buffer.alloc(0);
+    forward(rest);
+  }, held.length === 1 ? 50 : 1000);
 });
 
 process.stdin.on('end', () => {
