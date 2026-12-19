@@ -148,4 +148,89 @@ must time out in the child."
       (delete-process proc)
       (kill-buffer buf))))
 
+(defun ash-wide-test--screen (width &rest steps)
+  "Return the visible text after STEPS on a terminal WIDTH columns wide.
+A string is output; a number resizes the terminal to that width, with
+the repair the hub does after a resize.  Signals if eat failed."
+  (with-temp-buffer
+    (eat-mode)
+    (let ((inhibit-read-only t))
+      (setq eat-terminal (eat-term-make (current-buffer) (point)))
+      (eat-term-resize eat-terminal width 5)
+      (cl-letf (((symbol-function 'agent-session-hub--recover)
+                 (lambda (_terminal err) (signal (car err) (cdr err)))))
+        (dolist (step steps)
+          (if (stringp step)
+              (agent-session-hub--process-output eat-terminal step)
+            (eat-term-resize eat-terminal step 5)
+            (agent-session-hub--repair-display eat-terminal 'buffer))))
+      (let (chars)
+        (dolist (p (number-sequence (point-min) (1- (point-max))))
+          (unless (get-text-property p 'eat--t-invisible-space)
+            (push (char-after p) chars)))
+        (concat (nreverse chars))))))
+
+(ert-deftest agent-session-hub-test-wide-erase-inside-character ()
+  "Erasing with the cursor inside a wide character leaves no half of it."
+  (let ((k (substring ash-wide-test--kanji 0 1)))
+    (dolist (erase '("\e[K" "\e[J"))
+      (should (equal (ash-wide-test--screen 20 k "\b" erase "x") " x")))
+    (should (equal (ash-wide-test--screen 20 (concat k "b\r\nnext\e[1;2H")
+                                          "\e[1Kx")
+                   " xb\nnext"))
+    ;; The line below survives, also with the cursor at the end of line.
+    (should (equal (ash-wide-test--screen 20 (concat k "b\r\nnext\e[1;2H")
+                                          "\e[1Jx")
+                   " xb\nnext"))
+    (should (equal (ash-wide-test--screen 20 "ab\r\nnext\e[1;3H" "\e[1Jx")
+                   "  x\nnext"))))
+
+(ert-deftest agent-session-hub-test-wide-full-line-cursor ()
+  "After a full line the cursor counts as being on the last column."
+  (should (equal (ash-wide-test--screen 5 "abcde" "\bX") "abcXe"))
+  (should (equal (ash-wide-test--screen 5 "abcde" "\e[2DX") "abXde"))
+  (should (equal (ash-wide-test--screen 5 "abcde" "\e[K") "abcd")))
+
+(ert-deftest agent-session-hub-test-wide-any-cut ()
+  "The screen does not depend on where the output is cut in two."
+  (let* ((out (concat ash-wide-test--kanji "\b\e[K" "ab\e[1;2H\e[1J"
+                      ash-wide-test--kanji "\e[2D\e[1@x"))
+         (whole (ash-wide-test--screen 6 out)))
+    (dotimes (i (length out))
+      (should (equal (ash-wide-test--screen 6 (substring out 0 i)
+                                            (substring out i))
+                     whole)))))
+
+(ert-deftest agent-session-hub-test-wide-resize-cuts-character ()
+  "A wide character cut by a resize can be written over."
+  (let ((k ash-wide-test--kanji))
+    (dolist (alt '("" "\e[?1049h"))
+      (should (stringp (ash-wide-test--screen
+                        8 (concat alt k k) 5 (concat "\e[1;1H" k k "\e[Kx")))))))
+
+(ert-deftest agent-session-hub-test-wide-error-does-not-cascade ()
+  "A chunk eat fails on is reported once and later output still works."
+  (with-temp-buffer
+    (eat-mode)
+    (let ((inhibit-read-only t)
+          (feed (symbol-function 'eat-term-process-output))
+          (messages 0))
+      (setq eat-terminal (eat-term-make (current-buffer) (point)))
+      (eat-term-resize eat-terminal 20 5)
+      (cl-letf (((symbol-function 'agent-session-hub--message)
+                 (lambda (&rest _) (cl-incf messages)))
+                ((symbol-function 'eat-term-process-output)
+                 (lambda (terminal out)
+                   (if (not (equal out "BAD"))
+                       (funcall feed terminal out)
+                     ;; Fail halfway: the recorded column is now wrong.
+                     (cl-incf (eat--t-cur-x (eat--t-disp-cursor
+                                             (eat--t-term-display terminal)))
+                              7)
+                     (error "Boom")))))
+        (dolist (out '("abc" "BAD" "\e[9D" "BAD" "\e[1;1Hok"))
+          (agent-session-hub--process-output eat-terminal out)))
+      (should (= messages 1))
+      (should (string-prefix-p "okc" (buffer-string))))))
+
 ;;; agent-session-hub-wide-test.el ends here

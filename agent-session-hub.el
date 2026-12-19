@@ -334,11 +334,35 @@ Nothing is sent when the size did not change since the last message."
 
 (defun agent-session-hub--adjust-window-size (process windows)
   "Resize eat's terminal for PROCESS in WINDOWS, then the broker pty.
-Return the size, as `eat--adjust-process-window-size' does."
-  (let ((size (eat--adjust-process-window-size process windows)))
-    (when size
+Return the size, as `eat--adjust-process-window-size' does.  A resize
+can cut a multi-column character in two or fail halfway, so the display
+is repaired afterwards."
+  (let* ((failed nil)
+         (size (condition-case err
+                   (eat--adjust-process-window-size process windows)
+                 (error
+                  (setq failed t)
+                  (when (buffer-live-p (process-buffer process))
+                    (with-current-buffer (process-buffer process)
+                      (agent-session-hub--recover-resize err)))
+                  nil))))
+    (when (and (or size failed) (buffer-live-p (process-buffer process)))
+      (with-current-buffer (process-buffer process)
+        (when (and (boundp 'eat-terminal) eat-terminal)
+          (condition-case nil
+              (agent-session-hub--repair-display eat-terminal 'buffer)
+            (error nil)))))
+    (when (or size failed)
       (agent-session-hub--sync-size process))
     size))
+
+(defvar-local agent-session-hub--pending-escape nil
+  "Incomplete escape sequence that ended the previous output, or nil.
+It is put in front of the next output, so that the splitting of output
+at escape sequences always sees whole sequences.")
+
+(defvar-local agent-session-hub--error-reported nil
+  "Non-nil once a terminal error was reported for this buffer.")
 
 ;;;; Spawning
 
@@ -486,6 +510,7 @@ placeholders and suggestions looked like typed input."
   "Run COMMAND (PROGRAM . ARGS) in the eat BUFFER as process NAME.
 A non-nil CWD is the working directory of COMMAND."
   (with-current-buffer buffer
+    (setq agent-session-hub--pending-escape nil)
     (agent-session-hub--set-char-widths)
     (agent-session-hub--set-line-display)
     (agent-session-hub--set-faint-face)
@@ -522,6 +547,12 @@ A non-nil CWD is the working directory of COMMAND."
 ;; be done by advising `eat--t-write' because eat is native-compiled
 ;; and its internal calls bypass advice, so hub buffers use their own
 ;; process filter that splits the output around wide characters.
+;;
+;; The same split protects eat's erase and shift sequences, which do not
+;; know that a wide character is stored as an invisible space plus the
+;; character, and a cursor eat counts one column too far after a full
+;; line.  An error of eat is caught and the display repaired, so one bad
+;; piece cannot stop the output that follows.
 
 (defconst agent-session-hub--filter-interval 0.02
   "Seconds between processing of queued broker output.")
@@ -532,38 +563,355 @@ A non-nil CWD is the working directory of COMMAND."
 (defvar-local agent-session-hub--timer nil
   "Pending timer that processes `agent-session-hub--queue'.")
 
-(defun agent-session-hub--feed-wide (terminal str)
-  "Feed STR to TERMINAL, wrapping wide characters that do not fit.
-STR must contain at least one character wider than one column."
+(defconst agent-session-hub--split-regexp
+  "[^\0-\x7f]\\|\b\\|\e\\[[0-9;:]*[KJ@PXLMD]"
+  "Match what output is split at before it is fed to eat.
+That is a non-ASCII character (possibly wide), a backspace, or a CSI
+sequence without private prefix that erases, shifts, scrolls lines or
+moves the cursor left.  The last three need the cursor and the
+characters around it to be in a state eat can handle.")
+
+(defconst agent-session-hub--incomplete-escape-regexp
+  "\e\\(?:\\[[0-?]*[ -/]*\\)?\\'"
+  "Match an escape sequence cut short at the end of a string.")
+
+(defun agent-session-hub--live-term-p (terminal)
+  "Return non-nil if TERMINAL is an eat terminal with a live buffer."
+  (and (eat--t-term-p terminal)
+       (buffer-live-p (eat--t-term-buffer terminal))))
+
+(defun agent-session-hub--blank-cells (beg end)
+  "Turn the characters from BEG to END into plain spaces, in place.
+Every property eat uses for multi-column characters is removed; the
+face stays.  The length of the text does not change."
+  (let ((inhibit-read-only t)
+        (inhibit-modification-hooks t)
+        (pos beg))
+    (while (< pos end)
+      (unless (memq (char-after pos) '(?\s ?\n))
+        (let ((face (get-text-property pos 'face))
+              (font-lock-face (get-text-property pos 'font-lock-face)))
+          (save-excursion
+            (goto-char pos)
+            (delete-char 1)
+            (insert (propertize " " 'face face
+                                'font-lock-face font-lock-face)))))
+      (cl-incf pos))
+    (remove-text-properties
+     beg end '(invisible nil eat--t-invisible-space nil eat--t-char-width nil))))
+
+(defun agent-session-hub--unwide-at-point (&optional inclusive)
+  "Replace the multi-column character that point is inside of by spaces.
+Point is inside when it is between its invisible spaces and the
+character, or between two of the invisible spaces.  With INCLUSIVE also
+replace a character that starts at point.  Point and the column stay as
+they are.  Eat's erase functions leave an orphan invisible space behind
+in these cases, and the next write signals an error."
+  (let* ((p (point))
+         (inv-here (get-text-property p 'eat--t-invisible-space))
+         (inv-before (and (> p (point-min))
+                          (get-text-property (1- p) 'eat--t-invisible-space))))
+    (cond
+     ((or inv-before (and inclusive inv-here))
+      (let* ((beg (previous-single-property-change
+                   (if inv-here (1+ p) p) 'eat--t-invisible-space
+                   nil (point-min)))
+             (run-end (if inv-here
+                          (next-single-property-change
+                           p 'eat--t-invisible-space nil (point-max))
+                        p))
+             (end (if (and (< run-end (point-max))
+                           (get-text-property run-end 'eat--t-char-width)
+                           (not (get-text-property
+                                 run-end 'eat--t-invisible-space)))
+                      (1+ run-end)
+                    run-end)))
+        (agent-session-hub--blank-cells beg end)))
+     ((and (not inv-here) (get-text-property p 'eat--t-char-width))
+      ;; An orphan character, its invisible spaces are gone.
+      (agent-session-hub--blank-cells p (1+ p))))))
+
+(defun agent-session-hub--goto-column (x)
+  "Move point to column X (one-based) of the current line.
+Pad the line with spaces if it is shorter.  Run in `eat--t-with-env'."
+  (let* ((bol (car (eat--t-bol)))
+         (eol (car (eat--t-eol)))
+         (target (+ bol (max x 1) -1)))
+    (if (> target eol)
+        (progn (goto-char eol)
+               (insert (make-string (- target eol) ?\s)))
+      (goto-char target))))
+
+(defun agent-session-hub--prepare-sequence (terminal seq)
+  "Make the screen of TERMINAL safe for the sequence SEQ, return what to feed.
+SEQ is a backspace or a CSI sequence matched by
+`agent-session-hub--split-regexp'; the parser must be idle.
+
+A terminal keeps the cursor on the last column after a full line,
+eat counts it one column further, so the cursor is stepped back first.
+Erasing and shifting sequences get a multi-column character at point
+replaced by spaces, and the cases where eat erases one cell too many or
+too few are put right.  Line insertion and deletion get their count
+clamped to the scroll region."
+  (let* ((bs (eq (aref seq 0) ?\b))
+         (final (unless bs (aref seq (1- (length seq)))))
+         (params (unless bs (substring seq 2 -1)))
+         (result seq))
+    (eat--t-with-env terminal
+      (let* ((disp (eat--t-term-display terminal))
+             (cursor (eat--t-disp-cursor disp)))
+        (when (= (eat--t-cur-x cursor) (1+ (eat--t-disp-width disp)))
+          (eat--t-cur-left 1))
+        (when (memq final '(?K ?J ?@ ?P ?X))
+          (agent-session-hub--unwide-at-point
+           (and (memq final '(?K ?J)) (= (string-to-number params) 1))))
+        (cond
+         ((and (eq final ?J) (= (string-to-number params) 1)
+               (or (eobp) (eq (char-after) ?\n)))
+          ;; Eat would erase the newline, or end one column off.
+          (save-excursion (insert " ")))
+         ((memq final '(?L ?M))
+          (let ((y (eat--t-cur-y cursor))
+                (end (eat--t-term-scroll-end terminal)))
+            (when (<= (eat--t-term-scroll-begin terminal) y end)
+              (let* ((rest (1+ (- end y)))
+                     (n (max 1 (string-to-number params)))
+                     (count (min n rest))
+                     (op (if (and (eq final ?M) (= count rest)) ?L final)))
+                (cond
+                 ((and (= count rest)
+                       (not (eat--t-face-bg (eat--t-term-face terminal))))
+                  ;; Inserting or deleting every line down to the end of
+                  ;; the region just empties them, which eat gets wrong
+                  ;; when the region does not reach the display's end.
+                  (agent-session-hub--empty-lines (- end y))
+                  (setq result nil))
+                 ((not (and (= count n) (eq op final)))
+                  (setq result (format "\e[%d%c" count op)))))))))))
+    result))
+
+(defun agent-session-hub--empty-lines (more)
+  "Empty the current line and the MORE lines after it.
+Leave point at the column it was in.  Run in `eat--t-with-env'."
+  (let* ((x (eat--t-cur-x (eat--t-disp-cursor
+                           (eat--t-term-display eat--t-term))))
+         (bol (car (eat--t-bol)))
+         (eol (car (eat--t-eol more))))
+    (delete-region bol eol)
+    (goto-char bol)
+    (when (< bol (point-max))
+      (insert (make-string more ?\n))
+      (goto-char bol))
+    (agent-session-hub--goto-column x)))
+
+(defun agent-session-hub--fix-wide-cells (beg end)
+  "Blank the orphan parts of multi-column characters between BEG and END.
+A complete character is a run of width-1 invisible spaces followed by
+the character itself."
+  (let ((pos beg))
+    (while (< pos end)
+      (cond
+       ((get-text-property pos 'eat--t-invisible-space)
+        (let* ((w (get-text-property pos 'eat--t-char-width))
+               (run-end (or (next-single-property-change
+                             pos 'eat--t-invisible-space nil end)
+                            end)))
+          (if (and w (= (- run-end pos) (1- w)) (< run-end end)
+                   (eq (get-text-property run-end 'eat--t-char-width) w)
+                   (not (get-text-property run-end 'eat--t-invisible-space)))
+              (setq pos (1+ run-end))
+            (agent-session-hub--blank-cells pos run-end)
+            (setq pos run-end))))
+       ((get-text-property pos 'eat--t-char-width)
+        (agent-session-hub--blank-cells pos (1+ pos))
+        (setq pos (1+ pos)))
+       (t
+        (setq pos (min (or (next-single-property-change
+                            pos 'eat--t-char-width nil end)
+                           end)
+                       (or (next-single-property-change
+                            pos 'eat--t-invisible-space nil end)
+                           end))))))))
+
+(defun agent-session-hub--repair-display (terminal from)
+  "Repair the display of TERMINAL after an error.
+Blank orphan parts of multi-column characters, then put the cursor
+at a place inside the display where its recorded position and the
+buffer position agree.  FROM is `recorded' to take the recorded
+coordinates, or `buffer' to take the buffer position."
+  (when (agent-session-hub--live-term-p terminal)
+    (let ((inhibit-read-only t)
+          (inhibit-modification-hooks t))
+      (eat--t-with-env terminal
+        (let* ((disp (eat--t-term-display terminal))
+               (cursor (eat--t-disp-cursor disp))
+               (width (eat--t-disp-width disp))
+               (height (eat--t-disp-height disp))
+               (begin (marker-position (eat--t-disp-begin disp)))
+               y x)
+          (agent-session-hub--fix-wide-cells begin (point-max))
+          (if (and (eq from 'buffer) (>= (point) begin))
+              (setq y (1+ (how-many "\n" begin (point)))
+                    x (1+ (- (point) (car (eat--t-bol)))))
+            (setq y (if (eq from 'buffer) 1 (eat--t-cur-y cursor))
+                  x (if (eq from 'buffer) 1 (eat--t-cur-x cursor))))
+          (setq y (max 1 (min (or y 1) height))
+                x (max 1 (min (or x 1) (1+ width))))
+          (goto-char begin)
+          (dotimes (_ (1- y))
+            (goto-char (car (eat--t-eol)))
+            (if (eobp) (insert "\n") (forward-char)))
+          (agent-session-hub--goto-column x)
+          (agent-session-hub--unwide-at-point)
+          (setf (eat--t-cur-y cursor) y
+                (eat--t-cur-x cursor) x))))))
+
+(defun agent-session-hub--sync-cursor (terminal)
+  "Make the buffer position of TERMINAL's cursor match its recorded column."
+  (let* ((cursor (eat--t-disp-cursor (eat--t-term-display terminal)))
+         (x (eat--t-cur-x cursor))
+         (pos (marker-position (eat--t-cur-position cursor))))
+    (when (and pos
+               (with-current-buffer (eat--t-term-buffer terminal)
+                 (save-excursion
+                   (goto-char pos)
+                   (/= (1+ (eat--t-current-col)) x))))
+      (let ((inhibit-read-only t)
+            (inhibit-modification-hooks t))
+        (eat--t-with-env terminal
+          (agent-session-hub--goto-column x)
+          (agent-session-hub--unwide-at-point))))))
+
+(defun agent-session-hub--recover (terminal err)
+  "Report the error ERR once, then repair the display of TERMINAL."
+  (unless agent-session-hub--error-reported
+    (setq agent-session-hub--error-reported t)
+    (agent-session-hub--message "terminal error: %S (display repaired)" err))
+  (condition-case nil
+      (agent-session-hub--repair-display terminal 'recorded)
+    (error nil)))
+
+(defun agent-session-hub--recover-resize (err)
+  "Report the error ERR of a resize once for the current buffer."
+  (unless agent-session-hub--error-reported
+    (setq agent-session-hub--error-reported t)
+    (agent-session-hub--message "terminal resize error: %S" err)))
+
+(defun agent-session-hub--feed-piece (terminal piece &optional sequence)
+  "Feed the string PIECE to TERMINAL, surviving errors of eat.
+A non-nil SEQUENCE says PIECE is one sequence for
+`agent-session-hub--prepare-sequence'.  After the piece the cursor is
+checked.  An error repairs the display and the output goes on."
+  (condition-case err
+      (let ((live (agent-session-hub--live-term-p terminal)))
+        (when (and sequence live (null (eat--t-term-parser-state terminal)))
+          (setq piece (agent-session-hub--prepare-sequence terminal piece)))
+        (when piece
+          (eat-term-process-output terminal piece))
+        (when live
+          (agent-session-hub--sync-cursor terminal)))
+    (error (agent-session-hub--recover terminal err))))
+
+(defun agent-session-hub--skip-last-cell (terminal)
+  "Step over the last cell of the cursor line of TERMINAL.
+Leave the cursor in the pending wrap state, without writing to the
+cell.  Return nil, doing nothing, if the cell is empty."
+  (when (agent-session-hub--live-term-p terminal)
+    (eat--t-with-env terminal
+      (when (and (< (point) (point-max)) (/= (char-after) ?\n))
+        (forward-char)
+        (setf (eat--t-cur-x (eat--t-disp-cursor (eat--t-term-display terminal)))
+              (1+ (eat--t-disp-width (eat--t-term-display terminal))))
+        t))))
+
+(defun agent-session-hub--feed-wide-char (terminal char width)
+  "Feed the wide CHAR of WIDTH columns to TERMINAL, wrapping it if needed."
   (let* ((disp (eat--t-term-display terminal))
          (cursor (eat--t-disp-cursor disp))
-         (pos 0)
-         (end (length str)))
-    (while (< pos end)
-      (let ((next pos)
-            (w 1))
-        ;; Plain run up to the next wide character.
-        (while (and (< next end)
-                    (<= (setq w (char-width (aref str next))) 1))
-          (cl-incf next))
-        (when (> next pos)
-          (eat-term-process-output terminal (substring str pos next)))
-        (when (< next end)
-          (let ((width (eat--t-disp-width disp)))
-            (when (<= w width)
-              ;; Pad the last column so eat wraps before the character.
-              (when (and (null (eat--t-term-parser-state terminal))
-                         (= (eat--t-cur-x cursor) width))
-                (eat-term-process-output terminal " "))
-              (eat-term-process-output
-               terminal (substring str next (1+ next))))))
-        (setq pos (1+ next))))))
+         (columns (eat--t-disp-width disp)))
+    (when (<= width columns)
+      ;; Make eat wrap before the character, as a terminal does when it
+      ;; does not fit: the last column is skipped, with what is in it.
+      (when (and (null (eat--t-term-parser-state terminal))
+                 (= (eat--t-cur-x cursor) columns))
+        (unless (agent-session-hub--skip-last-cell terminal)
+          (agent-session-hub--feed-piece terminal " ")))
+      (agent-session-hub--feed-piece terminal (string char)))))
+
+(defun agent-session-hub--fitting-run-end (terminal str pos)
+  "Return the end of the text in STR from POS that fits TERMINAL's line.
+Only printable characters of one or more columns count, so the text
+cannot wrap or move the cursor elsewhere.  Return POS if nothing fits
+or the parser is inside a sequence."
+  (if (not (and (agent-session-hub--live-term-p terminal)
+                (null (eat--t-term-parser-state terminal))))
+      pos
+    (let* ((disp (eat--t-term-display terminal))
+           (room (- (1+ (eat--t-disp-width disp))
+                    (eat--t-cur-x (eat--t-disp-cursor disp))))
+           (end (length str))
+           c w)
+      (while (and (< pos end)
+                  (>= (setq c (aref str pos)) ?\s)
+                  (/= c ?\d)
+                  (> (setq w (char-width c)) 0)
+                  (>= (setq room (- room w)) 0))
+        (cl-incf pos))
+      pos)))
+
+(defun agent-session-hub--feed-wide (terminal str)
+  "Feed STR to TERMINAL, split where eat needs help.
+STR must match `agent-session-hub--split-regexp'.  Wide characters
+that do not fit wrap to the next line; the other split points are
+described at `agent-session-hub--prepare-sequence'."
+  (let ((pos 0)
+        (run 0)
+        (end (length str))
+        (case-fold-search nil))
+    (while (and (< pos end)
+                (string-match agent-session-hub--split-regexp str pos))
+      (let* ((mb (match-beginning 0))
+             (me (match-end 0))
+             (c (aref str mb))
+             (w (if (< c 128) 0 (char-width c))))
+        (cond
+         ((< c 128)
+          (when (> mb run)
+            (agent-session-hub--feed-piece terminal (substring str run mb)))
+          (agent-session-hub--feed-piece terminal (substring str mb me) t)
+          (setq pos me run me))
+         ((<= w 1)
+          (setq pos me))
+         (t
+          (when (> mb run)
+            (agent-session-hub--feed-piece terminal (substring str run mb)))
+          ;; One piece for all that fits the line: a piece per wide
+          ;; character makes a full repaint of CJK text slow.
+          (let ((fit (agent-session-hub--fitting-run-end terminal str mb)))
+            (if (> fit mb)
+                (agent-session-hub--feed-piece terminal (substring str mb fit))
+              (agent-session-hub--feed-wide-char terminal c w)
+              (setq fit me))
+            (setq pos fit run fit))))))
+    (when (< run end)
+      (agent-session-hub--feed-piece terminal (substring str run end)))))
 
 (defun agent-session-hub--process-output (terminal output)
-  "Process OUTPUT on TERMINAL without letting wide characters hang eat."
-  (if (string-match-p "[^\0-\x7f]" output)
-      (agent-session-hub--feed-wide terminal output)
-    (eat-term-process-output terminal output)))
+  "Process OUTPUT on TERMINAL without letting wide characters hang eat.
+An escape sequence cut short at the end of OUTPUT waits for the next
+output."
+  (when agent-session-hub--pending-escape
+    (setq output (concat agent-session-hub--pending-escape output)
+          agent-session-hub--pending-escape nil))
+  (when (string-match agent-session-hub--incomplete-escape-regexp output)
+    (setq agent-session-hub--pending-escape (match-string 0 output)
+          output (substring output 0 (match-beginning 0))))
+  (cond
+   ((string-empty-p output))
+   ((let ((case-fold-search nil))
+      (string-match-p agent-session-hub--split-regexp output))
+    (agent-session-hub--feed-wide terminal output))
+   (t (agent-session-hub--feed-piece terminal output))))
 
 ;; A program redrawing its screen moves the cursor to each place it
 ;; writes and back.  Drawing half a redraw moves point, and with it the
@@ -942,6 +1290,10 @@ A dropped connection is reattached after
 `agent-session-hub-reconnect-delay' seconds; a failed attempt drops
 again and retries the same way."
   (agent-session-hub--drain (process-buffer process) t)
+  ;; A sequence still cut short will never be completed.
+  (when (buffer-live-p (process-buffer process))
+    (with-current-buffer (process-buffer process)
+      (setq agent-session-hub--pending-escape nil)))
   (eat--sentinel process message)
   (when (agent-session-hub--reconnect-p (process-buffer process)
                                         (process-status process)
