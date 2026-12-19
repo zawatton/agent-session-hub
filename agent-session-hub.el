@@ -332,6 +332,38 @@ Nothing is sent when the size did not change since the last message."
              process
              (agent-session-hub--resize-message (car size) (cdr size)))))))))
 
+(defvar-local agent-session-hub--row-cache nil
+  "Rows of the last full-screen repaints, or nil.
+A vector [WIDTH HEIGHT MAIN-DISPLAY ROWS] where ROWS has one slot per
+screen row: nil, or (INCOMING-SGR SEGMENT OUTGOING-SGR SPAN) of the
+text last applied from that row on, which wraps over SPAN rows.
+See `agent-session-hub--feed-frames'.")
+
+(defvar-local agent-session-hub--sgr-state nil
+  "The SGR sequences since the last full reset in the output, or nil.
+The string is empty right after a reset.  Nil means unknown.")
+
+(defconst agent-session-hub--row-cache-max-age 5
+  "Seconds after which the remembered rows are forgotten.
+The next repaint is then applied in full, so a row that ever went wrong
+on the screen is put right, as it would be without the cache.")
+
+(defvar-local agent-session-hub--row-cache-since nil
+  "`float-time' at which the rows were last forgotten for their age.")
+
+(defun agent-session-hub--expire-row-cache ()
+  "Forget the rows if `agent-session-hub--row-cache-max-age' has passed."
+  (let ((now (float-time)))
+    (unless (and agent-session-hub--row-cache-since
+                 (< (- now agent-session-hub--row-cache-since)
+                    agent-session-hub--row-cache-max-age))
+      (agent-session-hub--clear-row-cache)
+      (setq agent-session-hub--row-cache-since now))))
+
+(defun agent-session-hub--clear-row-cache ()
+  "Forget what is known about the rows of the screen."
+  (setq agent-session-hub--row-cache nil))
+
 (defun agent-session-hub--adjust-window-size (process windows)
   "Resize eat's terminal for PROCESS in WINDOWS, then the broker pty.
 Return the size, as `eat--adjust-process-window-size' does.  A resize
@@ -348,6 +380,7 @@ is repaired afterwards."
                   nil))))
     (when (and (or size failed) (buffer-live-p (process-buffer process)))
       (with-current-buffer (process-buffer process)
+        (agent-session-hub--clear-row-cache)
         (when (and (boundp 'eat-terminal) eat-terminal)
           (condition-case nil
               (agent-session-hub--repair-display eat-terminal 'buffer)
@@ -522,7 +555,9 @@ the width the program counts with."
   "Run COMMAND (PROGRAM . ARGS) in the eat BUFFER as process NAME.
 A non-nil CWD is the working directory of COMMAND."
   (with-current-buffer buffer
-    (setq agent-session-hub--pending-escape nil)
+    (setq agent-session-hub--pending-escape nil
+          agent-session-hub--sgr-state nil)
+    (agent-session-hub--clear-row-cache)
     (agent-session-hub--set-char-widths)
     (agent-session-hub--set-line-display)
     (agent-session-hub--disable-emojify)
@@ -575,6 +610,9 @@ A non-nil CWD is the working directory of COMMAND."
 
 (defvar-local agent-session-hub--timer nil
   "Pending timer that processes `agent-session-hub--queue'.")
+
+(defvar-local agent-session-hub--last-drain nil
+  "`float-time' at which the last drain of this buffer ended, or nil.")
 
 (defconst agent-session-hub--split-regexp
   "[^\0-\x7f]\\|\b\\|\e\\[[0-9;:]*[KJ@PXLMD]"
@@ -797,6 +835,7 @@ coordinates, or `buffer' to take the buffer position."
 
 (defun agent-session-hub--recover (terminal err)
   "Report the error ERR once, then repair the display of TERMINAL."
+  (agent-session-hub--clear-row-cache)
   (unless agent-session-hub--error-reported
     (setq agent-session-hub--error-reported t)
     (agent-session-hub--message "terminal error: %S (display repaired)" err))
@@ -806,6 +845,7 @@ coordinates, or `buffer' to take the buffer position."
 
 (defun agent-session-hub--recover-resize (err)
   "Report the error ERR of a resize once for the current buffer."
+  (agent-session-hub--clear-row-cache)
   (unless agent-session-hub--error-reported
     (setq agent-session-hub--error-reported t)
     (agent-session-hub--message "terminal resize error: %S" err)))
@@ -927,6 +967,381 @@ output."
   (when (agent-session-hub--live-term-p terminal)
     (agent-session-hub--sync-cursor terminal)))
 
+;; Hidden Claude sessions make ConPTY repaint the whole screen several
+;; times a second, each repaint almost the same as the one before.  A
+;; repaint is "\e[H", the rows separated by "\r\n", and a short tail
+;; that moves the cursor.  Feeding all of it to eat dominates the time
+;; Emacs spends, so rows that are the same as the row last applied are
+;; not fed again; only the cursor movement (and the SGR state the row
+;; would have left) is.  This is exact only when the row is applied the
+;; same way at the same place, so anything that could make the screen
+;; differ from what the cache assumes empties the cache.
+
+(defconst agent-session-hub--frame-regexp "\e\\[\\(?:1;1\\)?H"
+  "Match the sequence that starts a repaint of the screen.")
+
+(defconst agent-session-hub--quiet-regexp
+  (concat "\\`\\(?:\e\\[[0-9;:]*m\\|\e\\[\\?25[hl]"
+          "\\|\e\\][^\a\e]*\\(?:\a\\|\e\\\\\\)"
+          "\\|\e\\[[0-9]*;?[0-9]*H\\|\e\\[[0-9]*[GC]\\)*\\'")
+  "Match output that changes no cell of the screen.
+That is SGR, showing and hiding the cursor, a title and cursor
+positioning without text.")
+
+(defconst agent-session-hub--title-regexp "\e\\][^\a\e]*\\(?:\a\\|\e\\\\\\)"
+  "Match a complete OSC sequence, such as one that sets the title.")
+
+(defun agent-session-hub--plain-row-p (string &optional title)
+  "Return non-nil if STRING is a row of a repaint that may be remembered.
+That is printable text, SGR, erase to the end of line, erase characters
+and cursor right, which give the same cells when applied again, and with
+TITLE non-nil also OSC sequences.  This goes from one control
+character to the next: a regexp for the whole row backtracks without
+end on a long row with a control character in it."
+  (let ((pos 0) (ok t) (case-fold-search nil)
+        (allowed (if title
+                     (concat "\e\\[\\(?:[0-9;:]*m\\|0?K\\|[0-9]*[CX]\\)\\|"
+                             agent-session-hub--title-regexp)
+                   "\e\\[\\(?:[0-9;:]*m\\|0?K\\|[0-9]*[CX]\\)")))
+    (while (and ok (setq pos (string-match "[\0-\x1f\x7f]" string pos)))
+      (if (eql pos (string-match allowed string pos))
+          (setq pos (match-end 0))
+        (setq ok nil)))
+    ok))
+
+(defconst agent-session-hub--sgr-regexp
+  (concat "\e\\(?:\\[\\([0-9;:]*\\)m\\|c\\|8\\|\\[!p"
+          "\\|\\[\\?\\(?:1049\\|1047\\|47\\)[hl]\\)")
+  "Match an SGR sequence, or one that makes the SGR state unknown.")
+
+(defconst agent-session-hub--sgr-max-length 400
+  "Longest SGR state that is kept; a longer one counts as unknown.")
+
+(defun agent-session-hub--sgr-scan (string state)
+  "Return the SGR state after STRING, given the state STATE before it."
+  (let ((pos 0) (case-fold-search nil))
+    (while (string-match agent-session-hub--sgr-regexp string pos)
+      (let ((params (match-string 1 string))
+            (seq (match-string 0 string)))
+        (setq pos (match-end 0))
+        (cond ((null params) (setq state nil))
+              ((member params '("" "0")) (setq state ""))
+              (state
+               (let ((new (concat state seq)))
+                 (setq state (and (<= (length new)
+                                      agent-session-hub--sgr-max-length)
+                                  new)))))))
+    state))
+
+(defun agent-session-hub--note-plain (string)
+  "Update the row cache and SGR state for STRING, output outside a repaint."
+  (if (not (string-search "\e" string))
+      (setq agent-session-hub--row-cache nil)
+    (let ((case-fold-search nil))
+      (unless (string-match-p agent-session-hub--quiet-regexp string)
+        (setq agent-session-hub--row-cache nil))
+      (setq agent-session-hub--sgr-state
+            (agent-session-hub--sgr-scan string agent-session-hub--sgr-state)))))
+
+(defun agent-session-hub--cache-usable-p (terminal)
+  "Return non-nil if rows of TERMINAL may be skipped or remembered now."
+  (let ((disp (eat--t-term-display terminal)))
+    (and (not (eat--t-term-ins-mode terminal))
+         (null (eat--t-term-parser-state terminal))
+         (= (eat--t-term-scroll-begin terminal) 1)
+         (= (eat--t-term-scroll-end terminal) (eat--t-disp-height disp)))))
+
+(defun agent-session-hub--segment-span (segment width)
+  "Return how many rows SEGMENT, written from column 1, takes at WIDTH.
+ConPTY sends a line that fills the width without a line feed, so one
+segment of a repaint can wrap over several rows."
+  (let ((pos 0) (end (length segment)) (col 0) (rows 1)
+        (case-fold-search nil))
+    (while (< pos end)
+      (let ((c (aref segment pos)))
+        (if (and (= c ?\e)
+                 (eql pos (string-match "\e\\[\\([0-9;:?]*\\)\\([A-Za-z]\\)"
+                                        segment pos)))
+            (progn
+              (pcase (aref segment (match-beginning 2))
+                (?C (setq col (min (1- width)
+                                   (+ col (max 1 (string-to-number
+                                                  (match-string 1 segment)))))))
+                ;; These step back from a full line, see
+                ;; `agent-session-hub--prepare-sequence'.
+                ((or ?K ?X) (setq col (min col (1- width)))))
+              (setq pos (match-end 0)))
+          (if (and (= c ?\e)
+                   (eql pos (string-match agent-session-hub--title-regexp
+                                          segment pos)))
+              (setq pos (match-end 0))
+            (let ((w (if (< c 128) 1 (char-width c))))
+              (when (> (+ col w) width)
+                (setq rows (1+ rows) col 0))
+              (setq col (+ col w)
+                    pos (1+ pos)))))))
+    rows))
+
+(defun agent-session-hub--store-row (terminal row entry)
+  "Remember ENTRY as what was applied from ROW (1-based) of TERMINAL on.
+Forget the other rows it covers."
+  (let ((cache agent-session-hub--row-cache)
+        (disp (eat--t-term-display terminal)))
+    (unless cache
+      (setq cache (vector (eat--t-disp-width disp) (eat--t-disp-height disp)
+                          (eat--t-term-main-display terminal)
+                          (make-vector (eat--t-disp-height disp) nil))
+            agent-session-hub--row-cache cache))
+    (aset (aref cache 3) (1- row) entry)
+    (agent-session-hub--forget-rows (1+ row) (+ row (nth 3 entry) -1))))
+
+(defun agent-session-hub--forget-rows (from to)
+  "Forget the rows FROM to TO (1-based, inclusive)."
+  (when agent-session-hub--row-cache
+    (let ((rows (aref agent-session-hub--row-cache 3)))
+      (while (<= from (min to (length rows)))
+        (aset rows (1- from) nil)
+        (setq from (1+ from))))))
+
+(defun agent-session-hub--feed-frame-whole (terminal string frame end pre)
+  "Feed the repaint of STRING from FRAME to END to TERMINAL, then learn it.
+PRE is the output in front of it that is fed with it, or nil.  Used when
+no row is remembered: everything but the tail is fed in one piece, and
+the rows are remembered if they were applied the way the cache assumes."
+  (let* ((disp (eat--t-term-display terminal))
+         (cursor (eat--t-disp-cursor disp))
+         (height (eat--t-disp-height disp))
+         (case-fold-search nil)
+         (start (progn (string-match agent-session-hub--frame-regexp string
+                                     frame)
+                       (match-end 0)))
+         (pos start)
+         (rows nil)
+         eol)
+    (while (and (setq eol (string-search "\r\n" string pos))
+                (<= (+ eol 2) end))
+      (push (cons pos eol) rows)
+      (setq pos (+ eol 2)))
+    (setq rows (nreverse rows))
+    (let* ((q (string-match "\e\\[[0-9;]*[HfG]" string pos))
+           (cut (if (and q (< q end)) q end))
+           (head (substring string pos cut))
+           (tail (substring string cut end))
+           (width (eat--t-disp-width disp))
+           (spans (mapcar (lambda (r)
+                            (agent-session-hub--segment-span
+                             (substring string (car r) (cdr r)) width))
+                          rows))
+           (last (+ (apply #'+ spans)
+                    (agent-session-hub--segment-span head width)))
+           (b0 (marker-position (eat--t-disp-begin disp)))
+           (state agent-session-hub--sgr-state)
+           (ok t)
+           entries)
+      (agent-session-hub--process-output
+       terminal (if pre
+                    (concat pre (substring string frame cut))
+                  (substring string frame cut)))
+      (unless (and (<= last height)
+                   (= (eat--t-cur-y cursor) last)
+                   (eql (marker-position (eat--t-disp-begin disp)) b0)
+                   (agent-session-hub--cache-usable-p terminal)
+                   (agent-session-hub--plain-row-p head t)
+                   (string-match-p agent-session-hub--quiet-regexp tail))
+        (setq ok nil))
+      (let ((row 1))
+        (dolist (r rows)
+          (let* ((span (pop spans))
+                 (seg (substring string (car r) (cdr r)))
+                 (out (if (string-search "\e" seg)
+                          (agent-session-hub--sgr-scan seg state)
+                        state)))
+            (when ok
+              (unless (agent-session-hub--plain-row-p seg)
+                (setq ok nil))
+              (when (and state out)
+                (push (list row (list state seg out span)) entries)))
+            (setq state out
+                  row (+ row span)))))
+      (when (string-search "\e" head)
+        (setq state (agent-session-hub--sgr-scan head state)))
+      (when (string-search "\e" tail)
+        (setq state (agent-session-hub--sgr-scan tail state)))
+      (setq agent-session-hub--sgr-state state)
+      (when ok
+        (dolist (e entries)
+          (agent-session-hub--store-row terminal (car e) (cadr e))))
+      (unless (string-empty-p tail)
+        (agent-session-hub--process-output terminal tail)))))
+
+(defun agent-session-hub--feed-frame-text (terminal string first)
+  "Feed STRING, which has a repaint start at index FIRST, to TERMINAL.
+See `agent-session-hub--feed-frames'."
+  (let* ((len (length string))
+         (disp (eat--t-term-display terminal))
+         (cursor (eat--t-disp-cursor disp))
+         (height (eat--t-disp-height disp))
+         (case-fold-search nil)
+         (batch nil)
+         (pre nil)
+         (frame first))
+    (cl-flet ((flush ()
+                (when batch
+                  (let ((text (apply #'concat (nreverse batch))))
+                    (setq batch nil)
+                    (agent-session-hub--process-output terminal text))))
+              (begin ()
+                (marker-position (eat--t-disp-begin disp))))
+      (when (> first 0)
+        (setq pre (substring string 0 first))
+        (agent-session-hub--note-plain pre))
+      (while frame
+        (string-match agent-session-hub--frame-regexp string frame)
+        (let* ((start (match-end 0))
+               (next (and (string-match agent-session-hub--frame-regexp
+                                        string start)
+                          (match-beginning 0)))
+               (end (or next len))
+               (pos start)
+               (row 1)
+               (b0 nil)
+               (done nil))
+          (let ((cache agent-session-hub--row-cache))
+            (when (and cache
+                       (not (and (= (aref cache 0) (eat--t-disp-width disp))
+                                 (= (aref cache 1) height)
+                                 (eq (aref cache 2)
+                                     (eat--t-term-main-display terminal)))))
+              (agent-session-hub--clear-row-cache)))
+          (when (null agent-session-hub--row-cache)
+            ;; Nothing to skip: feed the repaint in one piece, as it came,
+            ;; and learn its rows afterwards.
+            (agent-session-hub--feed-frame-whole terminal string frame end pre)
+            (setq pre nil
+                  done 'whole))
+          (when pre
+            (push pre batch)
+            (flush)
+            (setq pre nil))
+          (unless done
+            (push (substring string frame start) batch)
+            (setq b0 (begin))
+            (unless (agent-session-hub--cache-usable-p terminal)
+              (agent-session-hub--clear-row-cache)
+              (setq done t)))
+          ;; Complete rows.
+          (let (eol)
+            (while (and (not done)
+                        (setq eol (string-search "\r\n" string pos))
+                        (<= (+ eol 2) end))
+              (let* ((state agent-session-hub--sgr-state)
+                     (entry (and state agent-session-hub--row-cache
+                                 (aref (aref agent-session-hub--row-cache 3)
+                                       (1- row)))))
+                (cond
+                 ((>= row height)
+                  ;; A line feed in the last row scrolls.
+                  (agent-session-hub--clear-row-cache)
+                  (setq done t))
+                 ((and entry
+                       (string= state (nth 0 entry))
+                       (eq t (compare-strings string pos eol
+                                              (nth 1 entry) nil nil))
+                       (agent-session-hub--cache-usable-p terminal))
+                  (let ((out (nth 2 entry)))
+                    (unless (string= out state)
+                      (push "\e[m" batch)
+                      (push out batch))
+                    (dotimes (_ (nth 3 entry))
+                      (push "\r\n" batch))
+                    (setq agent-session-hub--sgr-state out
+                          pos (+ eol 2)
+                          row (+ row (nth 3 entry)))))
+                 (t
+                  (let* ((seg (substring string pos eol))
+                         (out (if (string-search "\e" seg)
+                                  (agent-session-hub--sgr-scan seg state)
+                                state))
+                         (span (agent-session-hub--segment-span
+                                seg (eat--t-disp-width disp))))
+                    (push (substring string pos (+ eol 2)) batch)
+                    (flush)
+                    (setq agent-session-hub--sgr-state out
+                          pos (+ eol 2))
+                    (cond
+                     ((not (and (<= (+ row span) height)
+                                (= (eat--t-cur-y cursor) (+ row span))
+                                (eql (begin) b0)
+                                (agent-session-hub--plain-row-p seg)))
+                      (agent-session-hub--clear-row-cache)
+                      (setq done t))
+                     (t
+                      (if (and state out
+                               (agent-session-hub--cache-usable-p terminal))
+                          (agent-session-hub--store-row
+                           terminal row (list state seg out span))
+                        (agent-session-hub--forget-rows row (+ row span -1)))
+                      (setq row (+ row span))))))))))
+          ;; What is left of the repaint: the last row and the tail.
+          (when (and (< pos end) (not (eq done 'whole)))
+            (let* ((q (string-match "\e\\[[0-9;]*[HfG]" string pos))
+                   (cut (if (and q (< q end)) q end))
+                   (head (substring string pos cut))
+                   (tail (substring string cut end))
+                   (last (+ row -1 (agent-session-hub--segment-span
+                                    head (eat--t-disp-width disp)))))
+              (agent-session-hub--note-plain-tail head tail)
+              (unless (string-empty-p head)
+                (push head batch))
+              (flush)
+              (cond
+               (done (agent-session-hub--clear-row-cache))
+               ((not (and (agent-session-hub--plain-row-p head t)
+                          (string-match-p agent-session-hub--quiet-regexp tail)
+                          (eql (begin) b0)
+                          (<= last height)
+                          (= (eat--t-cur-y cursor) last)))
+                (agent-session-hub--clear-row-cache))
+               (t (agent-session-hub--forget-rows row last)))
+              (unless (string-empty-p tail)
+                (agent-session-hub--process-output terminal tail))))
+          (flush)
+          (setq frame next))))))
+
+(defun agent-session-hub--note-plain-tail (head tail)
+  "Track the SGR state through HEAD and TAIL, the end of a repaint."
+  (let ((state agent-session-hub--sgr-state))
+    (when (string-search "\e" head)
+      (setq state (agent-session-hub--sgr-scan head state)))
+    (when (string-search "\e" tail)
+      (setq state (agent-session-hub--sgr-scan tail state)))
+    (setq agent-session-hub--sgr-state state)))
+
+(defun agent-session-hub--feed-frames (terminal string)
+  "Feed the output STRING to TERMINAL, skipping rows of repaints it has.
+STRING is everything drained at once.  A repaint starts with a cursor
+home and has its rows separated by CR LF.  A row that is the same text
+entered with the same SGR state as the row last applied at its place is
+not fed again, only the cursor movement and the SGR state it leaves.
+Everything that is not a whole row of a repaint is passed to
+`agent-session-hub--process-output' unchanged, and what could change
+the screen behind the cache's back empties it.  See
+`agent-session-hub--row-cache'."
+  (when agent-session-hub--pending-escape
+    (setq string (concat agent-session-hub--pending-escape string)
+          agent-session-hub--pending-escape nil))
+  (let ((first (and (agent-session-hub--live-term-p terminal)
+                    (let ((case-fold-search nil))
+                      (string-match agent-session-hub--frame-regexp
+                                    string)))))
+    (cond
+     ((null first)
+      (agent-session-hub--note-plain string)
+      (agent-session-hub--process-output terminal string))
+     (t
+      (agent-session-hub--expire-row-cache)
+      (agent-session-hub--feed-frame-text terminal string first)))))
+
 ;; A program redrawing its screen moves the cursor to each place it
 ;; writes and back.  Drawing half a redraw moves point, and with it the
 ;; cursor and an input method's preedit, to wherever the program was
@@ -1006,7 +1421,8 @@ for up to `agent-session-hub--sync-max-hold' seconds, unless FLUSH."
                       chunks (car split)))
             (setq agent-session-hub--sync-held-since nil))
           (when chunks
-            (agent-session-hub--show-output chunks)))))))
+            (agent-session-hub--show-output chunks))))
+      (setq agent-session-hub--last-drain (float-time)))))
 
 (defvar gcmh-high-cons-threshold)
 
@@ -1023,8 +1439,11 @@ few repaints.  The next idle collection of gcmh lowers it again."
 
 (defun agent-session-hub--show-output (chunks)
   "Feed the strings CHUNKS to this buffer's terminal and redisplay it.
-Each chunk is fed on its own, as it arrived: eat does not give the
-same screen for every way of cutting a stream that has wide characters."
+The chunks are joined and fed in one piece through
+`agent-session-hub--feed-frames'.  Feeding chunk by chunk was needed
+while eat gave a different screen for every way of cutting a stream
+with wide characters; `agent-session-hub--process-output' no longer
+depends on where the output is cut."
   (agent-session-hub--defer-gc)
   (let ((inhibit-read-only t)
         (inhibit-modification-hooks t)
@@ -1033,8 +1452,8 @@ same screen for every way of cutting a stream that has wide characters."
         (windows (agent-session-hub--follow-windows)))
     (save-restriction
       (widen)
-      (dolist (chunk chunks)
-        (agent-session-hub--process-output eat-terminal chunk))
+      (agent-session-hub--feed-frames
+       eat-terminal (if (cdr chunks) (apply #'concat chunks) (car chunks)))
       (eat-term-redisplay eat-terminal))
     ;; Move point and window points to the terminal cursor, as eat's
     ;; own output queue does.  Input methods draw their preedit and
@@ -1283,9 +1702,16 @@ buffers are meant to start in insert state."
       (with-current-buffer buffer
         (push output agent-session-hub--queue)
         (unless agent-session-hub--timer
+          ;; Leading edge: after a quiet time the first output is shown
+          ;; at once; output that follows closely is batched.
           (setq agent-session-hub--timer
-                (run-with-timer agent-session-hub--filter-interval nil
-                                #'agent-session-hub--drain buffer)))))))
+                (run-with-timer
+                 (if (or (null agent-session-hub--last-drain)
+                         (>= (- (float-time) agent-session-hub--last-drain)
+                             agent-session-hub--filter-interval))
+                     0
+                   agent-session-hub--filter-interval)
+                 nil #'agent-session-hub--drain buffer)))))))
 
 (defun agent-session-hub--reconnect-p (buffer status code)
   "Return non-nil if a process of BUFFER that ended with STATUS and CODE
