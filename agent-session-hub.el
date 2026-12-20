@@ -541,11 +541,14 @@ as an input method's inline preedit, would otherwise push a full line
 past the window edge and wrap it, shifting every line below.
 Automatic horizontal scrolling is off too: with truncated lines the
 last column holds the continuation glyph, so a terminal cursor in that
-column made Emacs scroll the window sideways and hide the line starts."
+column made Emacs scroll the window sideways and hide the line starts.
+A buffer's own `line-spacing', even 0, keeps redisplay from reusing the
+lines that did not change, so every change redrew the whole window."
   (when (bound-and-true-p visual-line-mode)
     (visual-line-mode -1))
   (setq-local word-wrap nil)
   (setq-local truncate-lines t)
+  (setq-local line-spacing nil)
   (setq-local auto-hscroll-mode nil))
 
 (defvar-local agent-session-hub--faint-cookie nil

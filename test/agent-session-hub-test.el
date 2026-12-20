@@ -199,7 +199,10 @@ and is drawn anyway once held too long or on FLUSH."
   "Hub buffers truncate instead of wrapping, even under visual-line-mode."
   (with-temp-buffer
     (visual-line-mode 1)
+    (setq line-spacing 1)
     (agent-session-hub--set-line-display)
+    (should (local-variable-p 'line-spacing))
+    (should-not line-spacing)
     (should-not visual-line-mode)
     (should-not word-wrap)
     (should truncate-lines)
